@@ -19,7 +19,7 @@
     "decimal.js": "10.6.0",
     "express": "5.1.0",
     "jose": "^6.2.1",
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/cors": "2.8.17",
