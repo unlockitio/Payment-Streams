@@ -33,10 +33,19 @@ import CantonStreams.Interface.Types
 import CantonStreams.Interface.Stream (StreamView(..), WithdrawResult(..), CancelResult(..))
 import CantonStreams.Stream.Accrual
 import CantonStreams.Settlement.Adapter
+import qualified DA.Set as Set
+import Cap.Core.AuthenticIdV1 (AuthenticId(..))
+import Cap.Governance.ExecutionV1 (Target, TargetView(..))
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
 
 -- Splice V2 AllocationRequest import. V1 is not supported.
 import qualified Splice.Api.Token.AllocationRequestV2 as AR2
 import qualified CantonStreams.Settlement.AllocationBridge as Bridge
+
+escrowTargetId : StreamConfig -> AuthenticId
+escrowTargetId config = AuthenticId with
+  authorities = Set.fromList [config.sender, config.recipient]
+  name = config.streamId
 
 -- | Compute accrued amount based on vesting mode. Top-level helper.
 computeAccrued : StreamConfig -> Time -> Decimal
@@ -313,6 +322,11 @@ template StreamEscrow
     --
     -- Interface choices fail closed and redirect to the native
     -- `Withdraw_Stream` / `Cancel_Stream` choices.
+
+    interface instance Target for StreamEscrow where
+      view = TargetView with
+        id = escrowTargetId config
+        meta = emptyMetadata
 
     interface instance AR2.AllocationRequest for StreamEscrow where
       -- Fail closed and direct callers to the native Daml choices.

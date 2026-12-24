@@ -1,0 +1,170 @@
+-- | Leg binding (AUTH-10..13): can the sender's allocation bind receiver and
+-- amount so the operator cannot divert a tranche? Same four parties and
+-- single-party submissions as Tests.Authority; the operator's own account is
+-- the diversion target.
+module Tests.LegBinding where
+
+import Daml.Script hiding (AnyContractId)
+import Splice.Api.Token.MetadataV1
+import qualified Splice.Api.Token.AllocationV2 as V2
+import Tests.Authority
+
+-- | Leg from the sender to any receiver.
+legTo : Env -> Party -> Text -> Decimal -> V2.TransferLeg
+legTo env receiver legId amount = V2.TransferLeg with
+  transferLegId = legId
+  sender = acct env.sender
+  receiver = acct receiver
+  amount
+  instrumentId = "USD"
+  meta = emptyMetadata
+
+-- | Sender spec with the legs bound on the authorizer side.
+boundSpec : Env -> [V2.TransferLeg] -> Optional Decimal -> V2.AllocationSpecification
+boundSpec env legs next = (senderSpec env 0.0) with
+  transferLegSides = map senderSideOf legs
+  nextIterationFunding = next >>= funding
+
+-- | The sender reserves funds bound to these legs; None disables iteration.
+reserveBound : Env -> [V2.TransferLeg] -> Optional Decimal -> Script (ContractId V2.Allocation)
+reserveBound env legs next = reserveWithSpec env [env.operator] (boundSpec env legs next)
+
+-- | A sender allocation in a batch, with the executor's extra legs and next funding.
+finalized : ContractId V2.Allocation -> [V2.TransferLeg] -> Optional Decimal -> V2.FinalizedAllocation
+finalized cid extra next = V2.FinalizedAllocation with
+  allocationCid = cid
+  extraTransferLegSides = map senderSideOf extra
+  nextIterationFunding = next >>= funding
+
+-- | The operator settles a batch alone.
+operatorSettles : Env -> [V2.TransferLeg] -> [V2.FinalizedAllocation] -> [ContractId V2.Allocation]
+  -> Script V2.SettlementFactory_SettleBatchResult
+operatorSettles env = settleBatch env env.operator [env.operator]
+
+-- | Settle a batch and return the sender's next iteration.
+operatorSettlesIterated : Env -> [V2.TransferLeg] -> [V2.FinalizedAllocation] -> [ContractId V2.Allocation]
+  -> Script (ContractId V2.Allocation)
+operatorSettlesIterated env legs allocations cids = do
+  res <- operatorSettles env legs allocations cids
+  let (senderResult :: _) = res.allocationSettleResults
+  settledNext senderResult
+
+-- | The operator cannot settle the batch to divert the tranche.
+assertCannotDivert : Text -> Text -> Env -> [V2.TransferLeg] -> [V2.FinalizedAllocation] -> [ContractId V2.Allocation] -> Script ()
+assertCannotDivert label fragment env =
+  assertCannotSettleBatch label Rule (Some fragment) env env.operator [env.operator] [env.operator]
+
+-- | The allocation binds exactly these legs.
+assertBoundLegs : Env -> ContractId V2.Allocation -> [V2.TransferLeg] -> Script ()
+assertBoundLegs env alloc legs = do
+  Some v <- allocationView env alloc
+  assertMsg "the allocation binds exactly the named legs" (v.allocation.transferLegSides == map senderSideOf legs)
+
+assertSingleShot : Env -> ContractId V2.Allocation -> Script ()
+assertSingleShot env alloc = do
+  Some v <- allocationView env alloc
+  assertMsg "iteration is disabled" (v.allocation.nextIterationFunding == None)
+
+-- | The next iteration carries no bound legs.
+assertNoBoundLegs : Env -> ContractId V2.Allocation -> Int -> Script ()
+assertNoBoundLegs env alloc n = do
+  Some v <- allocationView env alloc
+  assertMsg "the next iteration binds no legs" (null v.allocation.transferLegSides)
+  assertMsg ("this is iteration " <> show n) (v.numIterations == n)
+
+-- AUTH-10: unbound iterated allocation; the operator settles a tranche to itself.
+auth10UnboundDiversion : Script ()
+auth10UnboundDiversion = do
+  env <- setup
+  -- 1. Sender reserves funds with no bound legs
+  alloc <- reserveFunds env [env.operator] 100.0
+  -- 2. Operator allocates a receive side for its own account
+  let d1 = legTo env env.operator "divert-1" 10.0
+  own <- allocateReceiveSide env env.operator [env.operator] d1
+  -- 3. Operator settles the tranche to itself
+  _ <- operatorSettlesIterated env [d1] [finalized alloc [d1] (Some 90.0), receiveSide own] [alloc, own]
+  -- Outcome: the tranche was diverted
+  assertUnlocked env.operator 10.0
+  assertUnlocked env.recipient 0.0
+  assertLocked env.sender 90.0
+
+-- AUTH-11: single-shot allocation bound to the recipient leg; the operator settles it.
+auth11BoundIntended : Script ()
+auth11BoundIntended = do
+  env <- setup
+  let l1 = legTo env env.recipient "tranche-1" 10.0
+  -- 1. Sender reserves exactly the recipient's tranche, single-shot
+  alloc <- reserveBound env [l1] None
+  assertBoundLegs env alloc [l1]
+  assertSingleShot env alloc
+  assertLocked env.sender 10.0
+  assertUnlocked env.sender 90.0
+  -- 2. Recipient allocates its receive side
+  recv <- allocateReceiveSide env env.recipient [env.operator] l1
+  -- 3. Operator settles the bound tranche
+  res <- operatorSettles env [l1] [finalized alloc [] None, receiveSide recv] [alloc, recv]
+  let (senderResult :: _) = res.allocationSettleResults
+  assertFinalSettlement senderResult
+  -- Outcome
+  assertUnlocked env.recipient 10.0
+  assertLocked env.sender 0.0
+  assertUnlocked env.sender 90.0
+  assertUnlocked env.operator 0.0
+
+-- AUTH-12: the same bound allocation; the operator cannot redirect it to itself.
+auth12BoundDiversionFails : Script ()
+auth12BoundDiversionFails = do
+  env <- setup
+  let l1 = legTo env env.recipient "tranche-1" 10.0
+      d1 = legTo env env.operator "tranche-1" 10.0
+      d2 = legTo env env.operator "divert-1" 10.0
+  alloc <- reserveBound env [l1] None
+  -- Rule: the bound leg cannot be reused for the operator's account
+  own <- allocateReceiveSide env env.operator [env.operator] d1
+  assertCannotDivert "AUTH-12 same leg id redirected to operator" "missing authorizations"
+    env [d1] [finalized alloc [] None, receiveSide own] [alloc, own]
+  -- Rule: a single-shot allocation accepts no extra sender leg
+  own2 <- allocateReceiveSide env env.operator [env.operator] d2
+  assertCannotDivert "AUTH-12 extra sender leg on single-shot allocation" "extraTransferLegSides"
+    env [d2] [finalized alloc [d2] None, receiveSide own2] [alloc, own2]
+  assertLocked env.sender 10.0
+  assertUnlocked env.operator 0.0
+  -- Positive control: the bound tranche still settles to the recipient
+  recv <- allocateReceiveSide env env.recipient [env.operator] l1
+  _ <- operatorSettles env [l1] [finalized alloc [] None, receiveSide recv] [alloc, recv]
+  assertUnlocked env.recipient 10.0
+  assertUnlocked env.operator 0.0
+
+-- AUTH-13: an iterated allocation with a bound first leg does not constrain
+-- the executor: extra legs may go to any receiver, and the next iteration
+-- carries no bound legs.
+auth13IterationDoesNotConstrainExecutor : Script ()
+auth13IterationDoesNotConstrainExecutor = do
+  env <- setup
+  let l1 = legTo env env.recipient "tranche-1" 10.0
+      d1 = legTo env env.operator "divert-1" 5.0
+  -- 1. Sender reserves 100.0, binding only the first tranche
+  alloc <- reserveBound env [l1] (Some 90.0)
+  assertLocked env.sender 100.0
+  -- 2. Recipient and operator each allocate a receive side
+  recv <- allocateReceiveSide env env.recipient [env.operator] l1
+  own <- allocateReceiveSide env env.operator [env.operator] d1
+  -- 3. Operator settles the bound tranche plus an extra one to itself
+  next <- operatorSettlesIterated env [l1, d1]
+    [finalized alloc [d1] (Some 85.0), receiveSide recv, receiveSide own] [alloc, recv, own]
+  assertUnlocked env.recipient 10.0
+  assertUnlocked env.operator 5.0
+  assertLocked env.sender 85.0
+  assertNoBoundLegs env next 1
+  -- 4. A second tranche to the recipient, without the sender re-signing
+  let l2 = legTo env env.recipient "tranche-2" 15.0
+      d2 = legTo env env.operator "divert-2" 20.0
+  recv2 <- allocateReceiveSide env env.recipient [env.operator] l2
+  next2 <- operatorSettlesIterated env [l2] [finalized next [l2] (Some 70.0), receiveSide recv2] [next, recv2]
+  assertUnlocked env.recipient 25.0
+  -- 5. The operator diverts again on a later iteration
+  own2 <- allocateReceiveSide env env.operator [env.operator] d2
+  _ <- operatorSettles env [d2] [finalized next2 [d2] (Some 50.0), receiveSide own2] [next2, own2]
+  -- Outcome
+  assertUnlocked env.operator 25.0
+  assertLocked env.sender 50.0

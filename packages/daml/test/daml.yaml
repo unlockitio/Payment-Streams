@@ -17,4 +17,6 @@ data-dependencies:
   - ../main/.lib/splice-api-token-holding-v2-1.0.0.dar
   - ../main/.lib/splice-api-token-allocation-v2-1.0.0.dar
   - ../main/.lib/splice-api-token-allocation-request-v2-1.0.0.dar
+build-options:
+  - --target=2.3
 start-navigator: no

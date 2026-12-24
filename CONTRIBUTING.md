@@ -33,9 +33,16 @@ cd packages/dashboard && pnpm dev  # Vite dev server
 ```bash
 pnpm daml:deps      # download dependency DARs (legacy Daml Finance)
 node scripts/fetch-v2-dars.mjs --mode source-build  # Splice V2 DARs
-pnpm daml:build     # compile all Daml packages
-pnpm daml:test      # run Daml scenario tests
+# Obtain Concordia c85bd905703a2e4d7f02ab4ff62a5fdcbb488154 through your Git workflow.
+CONCORDIA_SOURCE=/path/to/pinned/concordia CONCORDIA_BUILD_WORK=/path/to/fresh/scratch \
+  bash scripts/provision-concordia.sh
+DPM_SDK_VERSION=3.5.11 pnpm daml:build
+DPM_SDK_VERSION=3.5.11 pnpm daml:test
 ```
+
+The mandatory core authentic-ID and governance-execution DARs are built from the pinned Concordia source by `provision-concordia.sh`, verified against source SHA-256 values and LF package IDs, and copied into main's `.lib`. This does not enable the optional integration package. Use an already installed DPM SDK 3.5.11 via the per-command override above: LF 2.3 is required by these dependencies and by the committed main/test manifests. Historical `sdk-version: 3.4.10` pins are not silently rewritten; the supported override selects the compatible compiler without changing global defaults. The provisioner performs no Git acquisition and never edits Concordia. CI obtains the pinned checkout explicitly. Network builds require the same provisioning before `pnpm daml:build:network`.
+
+The optional integration owns its voting rules and depends only on Concordia core packages. Run it with `CONCORDIA_SOURCE=/path/to/pinned/concordia CONCORDIA_TEST_WORK=/path/to/fresh/scratch bash scripts/test-daml-concordia.sh`; it does not build or use Concordia examples.
 
 **Note on Daml CI:** the canton-streams DAR depends on CIP-56 V2 Token
 Standard packages from `canton-network/splice`.

@@ -69,11 +69,15 @@ CID=$(docker create ghcr.io/digital-asset/decentralized-canton-sync/docker/valid
 mkdir -p /tmp/validator-dars
 docker cp $CID:/app/splice-node/dars/. /tmp/validator-dars/
 docker rm $CID
-pnpm daml:build:network -- \
+CONCORDIA_SOURCE=/path/to/pinned/concordia CONCORDIA_BUILD_WORK=/path/to/fresh/scratch \
+  bash scripts/provision-concordia.sh
+DPM_SDK_VERSION=3.5.11 pnpm daml:build:network -- \
   --network mainnet \
   --official-dir /tmp/validator-dars \
   --interfaces-dar /path/to/vetted/canton-streams-interfaces-1.0.0.dar
 ```
+
+The Concordia checkout must be pinned to `c85bd905703a2e4d7f02ab4ff62a5fdcbb488154`; provisioning verifies the exact core/execution inputs and package IDs. The network builder requires those two DARs and rejects unpinned package IDs. The SDK override is per invocation, not a global switch. Official token DAR compatibility checks still apply to the complete dependency graph; provisioning alone is not network-deployment approval. The optional governance integration is separate and uses Payment Streams-owned voting rules over Concordia core interfaces; see `packages/daml/concordia/README.md`.
 
 Omit `--interfaces-dar` only when the interfaces package has not previously
 been deployed. The generated DAR and dependency manifest are written to

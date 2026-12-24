@@ -1,0 +1,572 @@
+-- | Slice A: V2 token authority feasibility (AUTH-01..09) against the
+-- unmodified vendored splice-test-token-v2. Every external submission has
+-- exactly one acting party; disclosures only make contracts visible and grant
+-- no authority.
+module Tests.Authority where
+
+import DA.Assert ((===))
+import DA.List (dedup)
+import DA.Optional (fromSome, isNone, isSome)
+import qualified DA.Text as T
+import qualified DA.TextMap as TextMap
+import DA.Time (days, addRelTime)
+import Daml.Script hiding (AnyContractId)
+import Splice.Api.Token.MetadataV1
+import qualified Splice.Api.Token.HoldingV2 as V2
+import qualified Splice.Api.Token.AllocationV2 as V2
+import qualified Splice.Api.Token.AllocationInstructionV2 as V2
+import qualified Splice.Api.Token.TransferInstructionV2 as V2
+import qualified Splice.Testing.Tokens.TestTokenV2 as TT
+import qualified Splice.Testing.Tokens.TestTokenV2.AccountConfig as AC
+import Splice.Testing.Tokens.TestTokenV2.Holding (Token(..))
+import Splice.Testing.Tokens.TestTokenV2.Util (tokenRulesContextKey)
+
+data Env = Env with
+    sender : Party
+    recipient : Party
+    operator : Party
+    tokenAdmin : Party
+    rulesCid : ContractId TT.TokenRules
+    rulesD : Disclosure
+    deadline : Time
+
+-- | One acting party plus explicit disclosures. The Party type keeps it single-party.
+single : Party -> [Disclosure] -> SubmitOptions
+single party ds = actAs party <> discloseMany ds
+
+acct : Party -> V2.Account
+acct party = V2.Account with owner = Some party; provider = None; id = ""
+
+usd : Env -> V2.InstrumentId
+usd env = V2.InstrumentId with admin = env.tokenAdmin; id = "USD"
+
+ctx : Env -> ExtraArgs
+ctx env = ExtraArgs with
+  context = ChoiceContext with
+    values = TextMap.fromList [(tokenRulesContextKey, AV_ContractId (coerceContractId env.rulesCid))]
+  meta = emptyMetadata
+
+------------------------------------------------------------------------
+-- Story steps: each is one single-party submission
+------------------------------------------------------------------------
+
+-- | The token admin offers a mint to the party's basic account.
+offerMint : Env -> Party -> Decimal -> Script (ContractId V2.TransferInstruction)
+offerMint env party amount = do
+  now <- getTime
+  res <- submit env.tokenAdmin $ exerciseCmd env.rulesCid TT.TokenRules_OfferMint with
+    receiver = acct party
+    amount
+    instrumentId = usd env
+    offeredAt = now
+    receiverConfig = AC.AccountConfig with
+      admin = env.tokenAdmin
+      account = acct party
+      ownerConfig = AC.PartyConfig True True
+      providerConfig = AC.PartyConfig False False
+  pure (toInterfaceContractId @V2.TransferInstruction res.offerCid)
+
+-- | The receiver accepts the mint offer in its own submission.
+acceptMint : Env -> Party -> ContractId V2.TransferInstruction -> Script ()
+acceptMint env party offer = do
+  _ <- submit (single party [env.rulesD]) $ exerciseCmd offer V2.TransferInstruction_Accept with
+    actors = [party]; extraArgs = ctx env
+  pure ()
+
+-- | Four distinct parties; the token admin issues the token rules and mints 100.0 to the sender.
+setup : Script Env
+setup = do
+  sender <- allocateParty "v2-sender"
+  recipient <- allocateParty "v2-recipient"
+  operator <- allocateParty "v2-operator"
+  tokenAdmin <- allocateParty "v2-token-admin"
+  assertDistinctParties [sender, recipient, operator, tokenAdmin]
+  -- 1. Token admin creates the token rules
+  rulesCid <- submit tokenAdmin $ createCmd TT.TokenRules with admin = tokenAdmin
+  rulesD <- fromSome <$> queryDisclosure tokenAdmin rulesCid
+  now <- getTime
+  let env = Env with sender; recipient; operator; tokenAdmin; rulesCid; rulesD; deadline = addRelTime now (days 10)
+  -- 2. Token admin offers a mint to the sender
+  offer <- offerMint env sender 100.0
+  -- 3. Sender accepts the mint
+  acceptMint env sender offer
+  pure env
+
+ownTokens : Party -> Script [(ContractId Token, V2.HoldingView)]
+ownTokens party = do
+  rows <- query @Token party
+  pure [(cid, t.holding) | (cid, t) <- rows, t.holding.account.owner == Some party]
+
+unlocked : Party -> Script Decimal
+unlocked party = do
+  hs <- ownTokens party
+  pure (sum [h.amount | (_, h) <- hs, isNone h.lock])
+
+locked : Party -> Script Decimal
+locked party = do
+  hs <- ownTokens party
+  pure (sum [h.amount | (_, h) <- hs, isSome h.lock])
+
+settlementInfo : [Party] -> V2.SettlementInfo
+settlementInfo executors = V2.SettlementInfo with
+  executors; id = "stream-v2-1"; cid = None; meta = emptyMetadata
+
+-- | Tranche n of the stream, from the sender to the recipient.
+leg : Env -> Int -> Decimal -> V2.TransferLeg
+leg env n amount = V2.TransferLeg with
+  transferLegId = "tranche-" <> show n
+  sender = acct env.sender
+  receiver = acct env.recipient
+  amount
+  instrumentId = "USD"
+  meta = emptyMetadata
+
+senderSideOf : V2.TransferLeg -> V2.TransferLegSide
+senderSideOf l = V2.TransferLegSide with
+  transferLegId = l.transferLegId; side = V2.SenderSide; otherside = l.receiver
+  amount = l.amount; instrumentId = l.instrumentId; meta = l.meta
+
+receiverSideOf : V2.TransferLeg -> V2.TransferLegSide
+receiverSideOf l = V2.TransferLegSide with
+  transferLegId = l.transferLegId; side = V2.ReceiverSide; otherside = l.sender
+  amount = l.amount; instrumentId = l.instrumentId; meta = l.meta
+
+funding : Decimal -> Optional (TextMap.TextMap Decimal)
+funding amount = Some (TextMap.fromList [("USD", amount)])
+
+-- | Committed, finite-deadline, iterated funding spec for the sender.
+senderSpec : Env -> Decimal -> V2.AllocationSpecification
+senderSpec env amount = V2.AllocationSpecification with
+  admin = env.tokenAdmin
+  authorizer = acct env.sender
+  transferLegSides = []
+  settlementDeadline = Some env.deadline
+  nextIterationFunding = funding amount
+  committed = True
+  meta = emptyMetadata
+
+-- | Receive-side spec for one leg, authorized by the given party.
+receiverSpec : Env -> Party -> V2.TransferLeg -> V2.AllocationSpecification
+receiverSpec env party l = V2.AllocationSpecification with
+  admin = env.tokenAdmin
+  authorizer = acct party
+  transferLegSides = [receiverSideOf l]
+  settlementDeadline = Some env.deadline
+  nextIterationFunding = None
+  committed = False
+  meta = emptyMetadata
+
+allocateCmd : Env -> Party -> [Party] -> V2.AllocationSpecification -> [ContractId V2.Holding] -> Time
+  -> Commands V2.AllocationInstructionResult
+allocateCmd env actor executors spec inputs now =
+  exerciseCmd (toInterfaceContractId @V2.AllocationFactory env.rulesCid) V2.AllocationFactory_Allocate with
+    settlement = settlementInfo executors
+    allocation = spec
+    requestedAt = now
+    inputHoldingCids = inputs
+    extraArgs = ctx env
+    actors = [actor]
+
+completed : V2.AllocationInstructionResult -> Script (ContractId V2.Allocation)
+completed res = case res.output of
+  V2.AllocationInstructionResult_Completed cid -> pure cid
+  other -> abort ("expected completed allocation, got " <> show other)
+
+-- | The sender reserves its whole unlocked balance under the given spec.
+reserveWithSpec : Env -> [Party] -> V2.AllocationSpecification -> Script (ContractId V2.Allocation)
+reserveWithSpec env executors spec = do
+  hs <- ownTokens env.sender
+  now <- getTime
+  let inputs = [toInterfaceContractId @V2.Holding cid | (cid, h) <- hs, isNone h.lock]
+  res <- submit (single env.sender [env.rulesD]) (allocateCmd env env.sender executors spec inputs now)
+  completed res
+
+-- | The sender reserves funds as committed iterated funding, legs left to the executors.
+reserveFunds : Env -> [Party] -> Decimal -> Script (ContractId V2.Allocation)
+reserveFunds env executors amount = reserveWithSpec env executors (senderSpec env amount)
+
+-- | A party allocates its own receive side of one leg.
+allocateReceiveSide : Env -> Party -> [Party] -> V2.TransferLeg -> Script (ContractId V2.Allocation)
+allocateReceiveSide env party executors l = do
+  now <- getTime
+  res <- submit (single party [env.rulesD]) (allocateCmd env party executors (receiverSpec env party l) [] now)
+  completed res
+
+allocationView : Env -> ContractId V2.Allocation -> Script (Optional V2.AllocationView)
+allocationView env cid = queryInterfaceContractId @V2.Allocation env.tokenAdmin cid
+
+-- | Disclosures of the locked holdings, read by the admin, so a non-stakeholder can fetch them.
+lockedDisclosures : Env -> [ContractId V2.Allocation] -> Script [Disclosure]
+lockedDisclosures env cids = concat <$> forA cids (\cid -> do
+  Some v <- allocationView env cid
+  forA v.holdingCids (\h -> fromSome <$> queryDisclosure env.tokenAdmin (coerceContractId h : ContractId Token)))
+
+batchCmd : Env -> [Party] -> [Party] -> [V2.TransferLeg] -> [V2.FinalizedAllocation]
+  -> Commands V2.SettlementFactory_SettleBatchResult
+batchCmd env executors actors legs allocations =
+  exerciseCmd (toInterfaceContractId @V2.SettlementFactory env.rulesCid) V2.SettlementFactory_SettleBatch with
+    settlement = settlementInfo executors
+    transferLegs = legs
+    allocations
+    actors
+    extraArgs = ctx env
+
+-- | The sender's iterated allocation, settling one leg and reserving the remainder.
+senderTranche : ContractId V2.Allocation -> V2.TransferLeg -> Decimal -> V2.FinalizedAllocation
+senderTranche cid l remaining = V2.FinalizedAllocation with
+  allocationCid = cid; extraTransferLegSides = [senderSideOf l]; nextIterationFunding = funding remaining
+
+receiveSide : ContractId V2.Allocation -> V2.FinalizedAllocation
+receiveSide cid = V2.FinalizedAllocation with
+  allocationCid = cid; extraTransferLegSides = []; nextIterationFunding = None
+
+-- | An executor settles a batch as itself, with the locked holdings disclosed.
+settleBatch : Env -> Party -> [Party] -> [V2.TransferLeg] -> [V2.FinalizedAllocation] -> [ContractId V2.Allocation]
+  -> Script V2.SettlementFactory_SettleBatchResult
+settleBatch env party executors legs allocations cids = do
+  ds <- lockedDisclosures env cids
+  submit (single party (env.rulesD :: ds)) (batchCmd env executors [party] legs allocations)
+
+settleCmd : ContractId V2.Allocation -> [Party] -> Env -> V2.TransferLeg -> Decimal -> Commands V2.AllocationResult
+settleCmd cid actors env l remaining = exerciseCmd cid V2.Allocation_Settle with
+  actors; extraTransferLegSides = [senderSideOf l]; nextIterationFunding = funding remaining; extraArgs = ctx env
+
+cancelCmd : ContractId V2.Allocation -> [Party] -> Env -> Commands V2.AllocationResult
+cancelCmd cid actors env = exerciseCmd cid V2.Allocation_Cancel with actors; extraArgs = ctx env
+
+withdrawCmd : ContractId V2.Allocation -> [Party] -> Env -> Commands V2.AllocationResult
+withdrawCmd cid actors env = exerciseCmd cid V2.Allocation_Withdraw with actors; extraArgs = ctx env
+
+-- | The operator cancels the reservation alone.
+operatorCancels : Env -> ContractId V2.Allocation -> Script V2.AllocationResult
+operatorCancels env alloc = do
+  ds <- lockedDisclosures env [alloc]
+  submit (single env.operator (env.rulesD :: ds)) (cancelCmd alloc [env.operator] env)
+
+-- | The sender withdraws its reservation.
+senderWithdraws : Env -> ContractId V2.Allocation -> Script V2.AllocationResult
+senderWithdraws env alloc = submit (single env.sender [env.rulesD]) (withdrawCmd alloc [env.sender] env)
+
+-- | Wait until the reservation's settlement deadline has passed.
+waitPastDeadline : Env -> Script ()
+waitPastDeadline _ = passTime (days 11)
+
+settledNext : V2.AllocationResult -> Script (ContractId V2.Allocation)
+settledNext res = case res.output of
+  V2.AllocationResult_Settled (Some next) -> pure next
+  other -> abort ("expected settled with next iteration, got " <> show other)
+
+-- | First tranche: recipient allocates its receive side, operator batch-settles alone.
+settleFirstTranche : Env -> ContractId V2.Allocation -> Script (ContractId V2.Allocation)
+settleFirstTranche env senderAlloc = do
+  let l1 = leg env 1 10.0
+  recv <- allocateReceiveSide env env.recipient [env.operator] l1
+  res <- settleBatch env env.operator [env.operator] [l1] [senderTranche senderAlloc l1 90.0, receiveSide recv] [senderAlloc, recv]
+  let [senderResult, recvResult] = res.allocationSettleResults
+  assertFinalSettlement recvResult
+  settledNext senderResult
+
+------------------------------------------------------------------------
+-- Failure classification
+------------------------------------------------------------------------
+
+-- | Failure classes: missing ledger authority, token rule rejection, or an invisible contract.
+data Failure = Authority | Rule | Visibility deriving (Eq, Show)
+
+classify : SubmitError -> (Failure, Text)
+classify err = case err of
+  AuthorizationError msg -> (Authority, msg)
+  ContractNotFound{} -> (Visibility, show err)
+  _ -> (Rule, show err)
+
+-- | Submit as one party, require failure, and check its class and, optionally, a message fragment.
+failsAs : Text -> Failure -> Optional Text -> Party -> [Disclosure] -> Commands a -> Script ()
+failsAs label expected fragment party ds cmds = do
+  err <- submitWithError (single party ds) cmds
+  let (actual, msg) = classify err
+  debug ("CLASSIFY " <> label <> ": " <> show actual <> " :: " <> msg)
+  actual === expected
+  case fragment of
+    Some f -> assertMsg (label <> ": expected message fragment " <> show f) (f `T.isInfixOf` msg)
+    None -> pure ()
+
+------------------------------------------------------------------------
+-- Named outcome assertions
+------------------------------------------------------------------------
+
+assertDistinctParties : [Party] -> Script ()
+assertDistinctParties parties = assertMsg "the stream parties are distinct" (length (dedup parties) == length parties)
+
+assertUnlocked : Party -> Decimal -> Script ()
+assertUnlocked party amount = do
+  actual <- unlocked party
+  assertMsg (show party <> " should hold " <> show amount <> " unlocked, holds " <> show actual) (actual == amount)
+
+assertLocked : Party -> Decimal -> Script ()
+assertLocked party amount = do
+  actual <- locked party
+  assertMsg (show party <> " should hold " <> show amount <> " locked, holds " <> show actual) (actual == amount)
+
+assertNoHoldings : Party -> Script ()
+assertNoHoldings party = do
+  hs <- ownTokens party
+  assertMsg (show party <> " should hold no token") (null hs)
+
+assertSeesTokenRules : Party -> Int -> Script ()
+assertSeesTokenRules party n = do
+  rows <- query @TT.TokenRules party
+  assertMsg (show party <> " should see " <> show n <> " token rules") (length rows == n)
+
+-- | A fresh reservation: committed, with the finite deadline, the given executors and funding.
+assertReservation : Env -> ContractId V2.Allocation -> [Party] -> Decimal -> Script ()
+assertReservation env alloc executors amount = do
+  Some v <- allocationView env alloc
+  v.settlement.executors === executors
+  v.allocation.committed === True
+  v.allocation.settlementDeadline === Some env.deadline
+  v.allocation.nextIterationFunding === funding amount
+  v.numIterations === 0
+
+assertExecutors : Env -> ContractId V2.Allocation -> [Party] -> Script ()
+assertExecutors env alloc executors = do
+  Some v <- allocationView env alloc
+  v.settlement.executors === executors
+
+-- | Iteration n of the original reservation, with the same executors and the given remainder.
+assertNextIteration : Env -> ContractId V2.Allocation -> ContractId V2.Allocation -> Int -> [Party] -> Decimal -> Script ()
+assertNextIteration env next original n executors remainder = do
+  Some v <- allocationView env next
+  v.numIterations === n
+  v.originalAllocationCid === Some original
+  v.settlement.executors === executors
+  v.allocation.nextIterationFunding === funding remainder
+  v.allocation.committed === True
+
+assertOperatorSees : Env -> ContractId V2.Allocation -> Script ()
+assertOperatorSees env alloc = do
+  found <- queryInterfaceContractId @V2.Allocation env.operator alloc
+  assertMsg "the operator sees the reservation" (isSome found)
+
+assertAllocationActive : Env -> ContractId V2.Allocation -> Script ()
+assertAllocationActive env alloc = do
+  found <- allocationView env alloc
+  assertMsg "the allocation is still active" (isSome found)
+
+assertAllocationGone : Env -> ContractId V2.Allocation -> Script ()
+assertAllocationGone env alloc = do
+  found <- allocationView env alloc
+  assertMsg "the allocation is consumed" (isNone found)
+
+assertWithdrawn : V2.AllocationResult -> Script ()
+assertWithdrawn res = case res.output of
+  V2.AllocationResult_Withdrawn -> pure ()
+  other -> abort ("expected withdrawn, got " <> show other)
+
+assertCancelled : V2.AllocationResult -> Script ()
+assertCancelled res = case res.output of
+  V2.AllocationResult_Cancelled -> pure ()
+  other -> abort ("expected cancelled, got " <> show other)
+
+-- | Settled with no next iteration.
+assertFinalSettlement : V2.AllocationResult -> Script ()
+assertFinalSettlement res = case res.output of
+  V2.AllocationResult_Settled None -> pure ()
+  other -> abort ("expected final settlement, got " <> show other)
+
+assertCannotWithdrawYet : Text -> Env -> ContractId V2.Allocation -> Script ()
+assertCannotWithdrawYet label env alloc =
+  failsAs label Rule (Some "Cannot withdraw a committed allocation") env.sender [env.rulesD] (withdrawCmd alloc [env.sender] env)
+
+-- | The party cannot settle the allocation directly, claiming the given actors.
+assertCannotSettleDirectly : Text -> Failure -> Optional Text -> Env -> Party -> [Party] -> ContractId V2.Allocation
+  -> V2.TransferLeg -> Decimal -> Script ()
+assertCannotSettleDirectly label cls fragment env party actors alloc l remaining = do
+  ds <- lockedDisclosures env [alloc]
+  failsAs label cls fragment party (env.rulesD :: ds) (settleCmd alloc actors env l remaining)
+
+-- | The party cannot settle the batch, claiming the given actors.
+assertCannotSettleBatch : Text -> Failure -> Optional Text -> Env -> Party -> [Party] -> [Party]
+  -> [V2.TransferLeg] -> [V2.FinalizedAllocation] -> [ContractId V2.Allocation] -> Script ()
+assertCannotSettleBatch label cls fragment env party executors actors legs allocations cids = do
+  ds <- lockedDisclosures env cids
+  failsAs label cls fragment party (env.rulesD :: ds) (batchCmd env executors actors legs allocations)
+
+-- | The party cannot cancel the allocation, claiming the given actors.
+assertCannotCancel : Text -> Failure -> Optional Text -> Env -> Party -> [Party] -> ContractId V2.Allocation -> Script ()
+assertCannotCancel label cls fragment env party actors alloc = do
+  ds <- lockedDisclosures env [alloc]
+  failsAs label cls fragment party (env.rulesD :: ds) (cancelCmd alloc actors env)
+
+------------------------------------------------------------------------
+-- Stories
+------------------------------------------------------------------------
+
+-- | The fixture: four distinct parties, only the sender is funded, only the admin sees the rules.
+fixtureDistinctAndFunded : Script ()
+fixtureDistinctAndFunded = do
+  env <- setup
+  assertUnlocked env.sender 100.0
+  assertLocked env.sender 0.0
+  assertUnlocked env.recipient 0.0
+  assertNoHoldings env.operator
+  assertSeesTokenRules env.sender 0
+  assertSeesTokenRules env.tokenAdmin 1
+
+-- AUTH-01: sender allocates, executors [operator], committed; recipient unchanged.
+auth01SenderAllocates : Script ()
+auth01SenderAllocates = do
+  env <- setup
+  -- 1. Sender reserves its funds for the operator to settle
+  alloc <- reserveFunds env [env.operator] 100.0
+  -- Outcome
+  assertReservation env alloc [env.operator] 100.0
+  assertUnlocked env.sender 0.0
+  assertLocked env.sender 100.0
+  assertUnlocked env.recipient 0.0
+  assertOperatorSees env alloc
+
+-- AUTH-02: committed allocation cannot be withdrawn before the deadline; after it, it releases.
+auth02WithdrawDeadline : Script ()
+auth02WithdrawDeadline = do
+  env <- setup
+  alloc <- reserveFunds env [env.operator] 100.0
+  assertCannotWithdrawYet "AUTH-02 withdraw before deadline" env alloc
+  assertLocked env.sender 100.0
+  waitPastDeadline env
+  res <- senderWithdraws env alloc
+  assertWithdrawn res
+  assertUnlocked env.sender 100.0
+  assertLocked env.sender 0.0
+  assertAllocationGone env alloc
+  assertUnlocked env.recipient 0.0
+
+-- AUTH-03: direct Allocation_Settle by the operator alone fails; settle needs admin + executors.
+auth03DirectSettle : Script ()
+auth03DirectSettle = do
+  env <- setup
+  alloc <- reserveFunds env [env.operator] 100.0
+  let l1 = leg env 1 10.0
+  assertCannotSettleDirectly "AUTH-03 operator actors [operator]" Rule (Some "allowed actors")
+    env env.operator [env.operator] alloc l1 90.0
+  assertCannotSettleDirectly "AUTH-03 operator claims [admin, operator]" Authority None
+    env env.operator [env.tokenAdmin, env.operator] alloc l1 90.0
+  assertLocked env.sender 100.0
+  assertAllocationActive env alloc
+
+-- AUTH-04: batch without the receive-side allocation fails on coverage, not authority.
+auth04BatchWithoutReceiveSide : Script ()
+auth04BatchWithoutReceiveSide = do
+  env <- setup
+  alloc <- reserveFunds env [env.operator] 100.0
+  let l1 = leg env 1 10.0
+  assertCannotSettleBatch "AUTH-04 missing receive side" Rule (Some "missing authorizations")
+    env env.operator [env.operator] [env.operator] [l1] [senderTranche alloc l1 90.0] [alloc]
+  assertLocked env.sender 100.0
+  assertUnlocked env.recipient 0.0
+
+-- AUTH-05: recipient allocates the receive side; operator batch-settles; real balances move.
+auth05BatchSettle : Script ()
+auth05BatchSettle = do
+  env <- setup
+  -- 1. Sender reserves funds
+  alloc <- reserveFunds env [env.operator] 100.0
+  -- 2. Recipient allocates the receive side, 3. operator settles the first tranche
+  next <- settleFirstTranche env alloc
+  -- Outcome: 10.0 moved, 90.0 stays locked in the next iteration
+  assertAllocationGone env alloc
+  assertNextIteration env next alloc 1 [env.operator] 90.0
+  assertUnlocked env.recipient 10.0
+  assertLocked env.recipient 0.0
+  assertLocked env.sender 90.0
+  assertUnlocked env.sender 0.0
+
+-- AUTH-06: operator cancels before recipient acceptance; funds unlock without sender resubmission.
+auth06OperatorCancels : Script ()
+auth06OperatorCancels = do
+  env <- setup
+  alloc <- reserveFunds env [env.operator] 100.0
+  res <- operatorCancels env alloc
+  assertCancelled res
+  assertAllocationGone env alloc
+  assertUnlocked env.sender 100.0
+  assertLocked env.sender 0.0
+  assertUnlocked env.recipient 0.0
+
+-- AUTH-07: next iteration settles without the sender re-signing; executor and remainder carry.
+auth07NextIteration : Script ()
+auth07NextIteration = do
+  env <- setup
+  -- 1. Sender reserves funds once
+  alloc <- reserveFunds env [env.operator] 100.0
+  -- 2. First tranche: recipient allocates, operator settles
+  next <- settleFirstTranche env alloc
+  -- 3. Recipient allocates the second tranche's receive side
+  let l2 = leg env 2 15.0
+  recv2 <- allocateReceiveSide env env.recipient [env.operator] l2
+  -- 4. Operator settles the second tranche, no sender submission
+  res <- settleBatch env env.operator [env.operator] [l2] [senderTranche next l2 75.0, receiveSide recv2] [next, recv2]
+  let (senderResult2 :: _) = res.allocationSettleResults
+  next2 <- settledNext senderResult2
+  -- Outcome
+  assertAllocationGone env next
+  assertNextIteration env next2 alloc 2 [env.operator] 75.0
+  assertUnlocked env.recipient 25.0
+  assertLocked env.sender 75.0
+  assertUnlocked env.sender 0.0
+  -- 5. Operator cancels the rest; it unlocks for the sender
+  _ <- operatorCancels env next2
+  assertUnlocked env.sender 75.0
+  assertLocked env.sender 0.0
+
+-- AUTH-08: sender and recipient cannot settle or cancel; positive control afterwards.
+auth08PartiesUnauthorized : Script ()
+auth08PartiesUnauthorized = do
+  env <- setup
+  alloc <- reserveFunds env [env.operator] 100.0
+  let l1 = leg env 1 10.0
+  recv <- allocateReceiveSide env env.recipient [env.operator] l1
+  let legs = [l1]
+      allocations = [senderTranche alloc l1 90.0, receiveSide recv]
+      cids = [alloc, recv]
+  assertCannotSettleDirectly "AUTH-08 sender settles directly" Rule (Some "allowed actors")
+    env env.sender [env.sender] alloc l1 90.0
+  assertCannotCancel "AUTH-08 sender cancels" Rule (Some "allowed actors") env env.sender [env.sender] alloc
+  assertCannotCancel "AUTH-08 recipient cancels own receive side" Rule (Some "allowed actors") env env.recipient [env.recipient] recv
+  assertCannotSettleBatch "AUTH-08 recipient batch as recipient" Rule (Some "allowed actors")
+    env env.recipient [env.operator] [env.recipient] legs allocations cids
+  assertCannotSettleBatch "AUTH-08 sender batch claiming operator" Authority None
+    env env.sender [env.operator] [env.operator] legs allocations cids
+  assertCannotSettleBatch "AUTH-08 recipient batch claiming operator" Authority None
+    env env.recipient [env.operator] [env.operator] legs allocations cids
+  assertLocked env.sender 100.0
+  assertUnlocked env.recipient 0.0
+  _ <- settleBatch env env.operator [env.operator] legs allocations cids
+  assertUnlocked env.recipient 10.0
+  assertLocked env.sender 90.0
+
+-- AUTH-09: joint executors [operator, recipient]: the operator alone cannot settle or cancel.
+auth09JointExecutors : Script ()
+auth09JointExecutors = do
+  env <- setup
+  let executors = [env.operator, env.recipient]
+      l1 = leg env 1 10.0
+  alloc <- reserveFunds env executors 100.0
+  recv <- allocateReceiveSide env env.recipient executors l1
+  assertExecutors env alloc executors
+  let legs = [l1]
+      allocations = [senderTranche alloc l1 90.0, receiveSide recv]
+      cids = [alloc, recv]
+  assertCannotSettleBatch "AUTH-09 operator-only batch" Rule (Some "allowed actors")
+    env env.operator executors [env.operator] legs allocations cids
+  assertCannotSettleBatch "AUTH-09 recipient-only batch" Rule (Some "allowed actors")
+    env env.recipient executors [env.recipient] legs allocations cids
+  assertCannotSettleBatch "AUTH-09 operator claims both executors" Authority None
+    env env.operator executors executors legs allocations cids
+  assertCannotCancel "AUTH-09 operator-only cancel" Rule (Some "allowed actors") env env.operator [env.operator] alloc
+  assertCannotCancel "AUTH-09 operator claims both to cancel" Authority None env env.operator executors alloc
+  assertLocked env.sender 100.0
+  assertUnlocked env.recipient 0.0
+  waitPastDeadline env
+  _ <- senderWithdraws env alloc
+  assertUnlocked env.sender 100.0
+  assertLocked env.sender 0.0

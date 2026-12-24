@@ -1,0 +1,13 @@
+sdk-version: 3.5.11
+name: canton-streams-concordia-interfaces
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../concordia/.lib/cap-core-authentic-id-v1-0.1.0.dar
+  - ../concordia/.lib/cap-governance-execution-v1-0.1.0.dar
+  - ../main/.lib/splice-api-token-metadata-v1-1.0.0.dar
+build-options:
+  - --target=2.3

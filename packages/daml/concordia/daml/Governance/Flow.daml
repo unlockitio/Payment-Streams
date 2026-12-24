@@ -1,0 +1,209 @@
+module Governance.Flow where
+
+import DA.Action (when)
+import qualified DA.Map as Map
+import qualified DA.Set as Set
+import Splice.Api.Token.MetadataV1 (AnyContractId, ExtraArgs, emptyMetadata)
+import Cap.Core.AuthenticIdV1 (AuthenticId)
+import Cap.Governance.ExecutionV1
+import Cap.Governance.VoteV1
+import Cap.Governance.VotingV1
+import Governance.Rules
+import Governance.Timelock
+import Governance.VoteRecord (PrivateVoteRecord(..))
+import CantonStreams.Stream.StreamFlow
+import Governance.Consent (ownerElectorate)
+import Governance.Votable
+
+data FlowTerms = CreateFlow StreamFlow | StopFlow with
+    flowCid : ContractId StreamFlow
+    flow : StreamFlow
+    stopTime : Time
+    recipientSettlement : Decimal
+    senderRefund : Decimal
+    recipientSettlementReference : Optional Text
+    senderRefundReference : Optional Text
+  deriving (Eq, Show)
+
+termsFlow : FlowTerms -> StreamFlow
+termsFlow (CreateFlow flow) = flow
+termsFlow (StopFlow _ flow _ _ _ _ _) = flow
+
+flowParties : FlowTerms -> [Party]
+flowParties terms = let flow = termsFlow terms in [flow.sender, flow.recipient, flow.escrowOperator]
+
+flowAuthorities : FlowTerms -> Set.Set Party
+flowAuthorities terms = let flow = termsFlow terms in Set.fromList [flow.sender, flow.recipient]
+
+validConsent : FlowTerms -> Party -> Party -> Party -> Bool
+validConsent terms proposer accepter finalAccepter =
+  Set.size (Set.fromList (flowParties terms)) == 3
+    && Set.fromList [proposer, accepter, finalAccepter] == Set.fromList (flowParties terms)
+
+checkFlowRules : FlowTerms -> ContractId MajorityRules -> Update ()
+checkFlowRules terms rulesCid = do
+  rules <- fetch rulesCid
+  assertMsg "Rules must have exactly the two owner voters" (ownerElectorate (flowAuthorities terms) rules)
+
+template FlowProposal
+  with
+    terms : FlowTerms
+    proposer : Party
+    accepter : Party
+    finalAccepter : Party
+    rulesCid : ContractId MajorityRules
+    expiresAt : Time
+  where
+    signatory proposer
+    observer accepter, finalAccepter
+    ensure validConsent terms proposer accepter finalAccepter
+
+    choice AcceptFlowProposal : ContractId FlowAcceptedProposal
+      controller accepter
+      do
+        now <- getTime
+        assertMsg "Consent expired" (now < expiresAt)
+        when (Set.member accepter (flowAuthorities terms)) (checkFlowRules terms rulesCid)
+        create FlowAcceptedProposal with terms; proposer; accepter; finalAccepter; rulesCid; expiresAt
+
+    choice WithdrawFlowProposal : ()
+      controller proposer
+      do pure ()
+
+template FlowAcceptedProposal
+  with
+    terms : FlowTerms
+    proposer : Party
+    accepter : Party
+    finalAccepter : Party
+    rulesCid : ContractId MajorityRules
+    expiresAt : Time
+  where
+    signatory proposer, accepter
+    observer finalAccepter
+    ensure validConsent terms proposer accepter finalAccepter
+
+    choice FinalizeFlowProposal : ContractId FlowAction
+      controller finalAccepter
+      do
+        now <- getTime
+        assertMsg "Consent expired" (now < expiresAt)
+        when (Set.member finalAccepter (flowAuthorities terms)) (checkFlowRules terms rulesCid)
+        create FlowAction with terms; rulesCid; expiresAt; opened = False
+
+    choice WithdrawAcceptedFlowProposal : ()
+      with actor : Party
+      controller actor
+      do assertMsg "Not a consenting party" (actor `elem` [proposer, accepter])
+
+template FlowAction
+  with
+    terms : FlowTerms
+    rulesCid : ContractId MajorityRules
+    expiresAt : Time
+    opened : Bool
+  where
+    signatory flowParties terms
+    ensure Set.size (Set.fromList (flowParties terms)) == 3
+
+    choice WithdrawFlowAction : ()
+      with actor : Party
+      controller actor
+      do assertMsg "Not an action party" (actor `elem` flowParties terms)
+
+    nonconsuming choice ResolveFlowAction : Optional (ContractId Timelock)
+      with
+        actor : Party
+        voteRecordCids : [ContractId VoteRecord]
+        targetCids : Map.Map AuthenticId AnyContractId
+        extraArgs : ExtraArgs
+      controller actor
+      do
+        assertMsg "Not an owner" (Set.member actor (flowAuthorities terms))
+        checkFlowRules terms rulesCid
+        shards <- forA voteRecordCids (fetch . fromInterfaceContractId @PrivateVoteRecord)
+        assertMsg "Wrong action records" (all (\record -> record.actions == [(show terms, toInterfaceContractId self)]) shards)
+        assertMsg "Timelocked decision required" (all (\record -> case record.timing of ET_Timelocked _ -> True; _ -> False) shards)
+        result <- exercise (toInterfaceContractId @Voting rulesCid) Voting_Close with
+          actors = [actor]; voteRecordCids; targetCids; extraArgs
+        case result.result.output of
+          Some (CO_Timelocked cid) -> do
+            let typed = fromInterfaceContractId @MajorityTimelock cid
+            lock <- fetch typed
+            assertMsg "Wrong timelock" (lock.actionCid == toInterfaceContractId self && lock.resolverId.authorities == flowAuthorities terms)
+            archive typed
+            let operatorTerms = lock.executionTerms with executors = [[(termsFlow terms).escrowOperator]]
+            adapted <- create (lock with executionTerms = operatorTerms)
+            pure (Some (toInterfaceContractId adapted))
+          None -> do
+            archive self
+            pure None
+          _ -> abort "Unexpected closing output"
+
+    choice CancelFlowExecution : ()
+      with
+        actor : Party
+        timelockCid : ContractId MajorityTimelock
+        extraArgs : ExtraArgs
+      controller actor
+      do
+        assertMsg "Not an owner" (Set.member actor (flowAuthorities terms))
+        lock <- fetch timelockCid
+        assertMsg "Wrong timelock" (lock.actionCid == toInterfaceContractId self && lock.resolverId.authorities == flowAuthorities terms)
+        _ <- exercise (toInterfaceContractId @Timelock timelockCid) Timelock_Cancel with
+          actors = Set.toList (flowAuthorities terms); extraArgs
+        pure ()
+
+    choice ExpireFlowExecution : ()
+      with
+        actor : Party
+        timelockCid : ContractId MajorityTimelock
+      controller actor
+      do
+        assertMsg "Not an action party" (actor `elem` flowParties terms)
+        lock <- fetch timelockCid
+        assertMsg "Wrong timelock" (lock.actionCid == toInterfaceContractId self && lock.resolverId.authorities == flowAuthorities terms)
+        _ <- exercise (toInterfaceContractId @Timelock timelockCid) Timelock_Expire with actor
+        pure ()
+
+    interface instance VotableAction for FlowAction where
+      view = VotableActionView with opened
+      votableAction_openImpl arg = do
+        assertMsg "Complete owner authority required" (Set.fromList arg.actors == flowAuthorities terms)
+        assertMsg "The action is already opened" (not opened)
+        toInterfaceContractId <$> create this with opened = True
+
+    interface instance ExternalAction for FlowAction where
+      view = ExternalActionView with
+        actionId = show terms
+        authorizers = [Set.toList (flowAuthorities terms)]
+        snapshots = case terms of
+          CreateFlow _ -> Map.empty
+          StopFlow cid flow _ _ _ _ _ -> Map.singleton (flowTargetId flow)
+            (Snapshot with state = None; cid = Some (coerceContractId cid))
+        meta = emptyMetadata
+      externalAction_readStateImpl targetId targetCid = do
+        flow <- fetch (coerceContractId targetCid : ContractId StreamFlow)
+        assertMsg "Wrong target identity" (flowTargetId flow == targetId)
+        pure None
+      externalAction_executeImpl actionCid arg = do
+        assertMsg "Complete owner authority required" (Set.fromList arg.actors == flowAuthorities terms)
+        assertMsg "The action is not opened" opened
+        assertMsg "Unexpected action input" (arg.actionInput == None)
+        now <- getTime
+        assertMsg "Action expired" (now < expiresAt)
+        archive (fromInterfaceContractId @FlowAction actionCid)
+        created <- case terms of
+          CreateFlow flow -> do
+            assertMsg "Create has no target" (Map.null arg.targetCids && Map.null arg.snapshots)
+            cid <- create flow
+            pure [coerceContractId cid]
+          StopFlow cid flow stopTime recipientSettlement senderRefund recipientSettlementReference senderRefundReference -> do
+            assertMsg "Wrong or stale target CID" (arg.targetCids == Map.singleton (flowTargetId flow) (coerceContractId cid))
+            assertMsg "Unexpected closing snapshots" (Map.null arg.snapshots)
+            actual <- fetch cid
+            assertMsg "Wrong target terms" (actual == flow)
+            stopped <- exercise cid Stop_Flow with
+              stopTime; recipientSettlement; senderRefund; recipientSettlementReference; senderRefundReference
+            pure [coerceContractId stopped]
+        pure ExternalAction_ExecuteResult with created; meta = emptyMetadata

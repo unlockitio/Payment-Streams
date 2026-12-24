@@ -1,0 +1,29 @@
+-- | VotableAction: an action that the Payment Streams rules open when a
+-- decision is requested. Opening consumes the unopened action and returns the
+-- opened action, whose contract id names the decision.
+--
+-- Rules trust implementations. They re-check only that the opened action
+-- reports opened and that its ExternalAction authorizers cover the resolver.
+module Governance.Votable where
+
+import Cap.Governance.ExecutionV1 (ExternalAction)
+
+data VotableActionView = VotableActionView
+  with
+    opened : Bool
+  deriving (Eq, Show)
+
+interface VotableAction where
+  viewtype VotableActionView
+
+  votableAction_openImpl : VotableAction_Open -> Update (ContractId ExternalAction)
+
+  -- | Implementations MUST check that the actors are one of the action's
+  -- authorizer sets, MUST abort if it is already opened, MUST return the
+  -- opened action as an ExternalAction, and MUST archive that action when it
+  -- executes.
+  choice VotableAction_Open : ContractId ExternalAction
+    with
+      actors : [Party]
+    controller actors
+    do votableAction_openImpl this arg

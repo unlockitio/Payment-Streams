@@ -315,6 +315,8 @@ What this repo provides vs. what your dApp owns:
 
 ## Development
 
+The optional [governance integration](packages/daml/concordia/README.md) uses Payment Streams-owned voting rules over Concordia core interfaces, not Concordia example DARs. Decisions are named by the opened action's contract ID, with no transient vote record. It is not part of the ordinary deployment.
+
 Run the main checks:
 
 ```bash

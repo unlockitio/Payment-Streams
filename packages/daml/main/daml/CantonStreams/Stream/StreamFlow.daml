@@ -49,6 +49,10 @@
 module CantonStreams.Stream.StreamFlow where
 
 import qualified DA.Map as Map
+import qualified DA.Set as Set
+import Cap.Core.AuthenticIdV1 (AuthenticId(..))
+import Cap.Governance.ExecutionV1 (Target, TargetView(..))
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
 import DA.Time (RelTime, addRelTime, convertRelTimeToMicroseconds, days, microseconds, subTime)
 
 import CantonStreams.Interface.Types
@@ -56,6 +60,12 @@ import CantonStreams.Interface.Types
 import qualified Splice.Api.Token.AllocationRequestV2 as AR2
 import qualified CantonStreams.Settlement.AllocationBridge as Bridge
 import qualified DA.TextMap as TextMap
+
+-- | Governance target identity of a flow: its three signatories and stream id.
+flowTargetId : StreamFlow -> AuthenticId
+flowTargetId flow = AuthenticId with
+  authorities = Set.fromList [flow.sender, flow.recipient, flow.escrowOperator]
+  name = flow.streamId
 
 ------------------------------------------------------------------------
 -- FlowStatus — lifecycle states for a StreamFlow
@@ -423,6 +433,11 @@ template StreamFlow
     -- iterated-allocation primitive — per-period AllocationRequestV1
     -- emission was a degraded fallback that doubled audit surface for
     -- marginal value.
+
+    interface instance Target for StreamFlow where
+      view = TargetView with
+        id = flowTargetId this
+        meta = emptyMetadata
 
     interface instance AR2.AllocationRequest for StreamFlow where
       -- Real V2 interface impl signature is 2-arg: ContractId + choice record.

@@ -23,9 +23,12 @@ on:
       - 'packages/daml/**'
       - 'scripts/fetch-v2-dars.mjs'
       - 'scripts/build-network-dar.mjs'
+      - 'scripts/provision-concordia.sh'
       - 'scripts/check-daml-upgrade.sh'
       - 'scripts/v2-dar-pins.json'
       - 'scripts/test-all-daml.sh'
+      - 'scripts/test-daml-concordia.sh'
+      - 'multi-package.concordia.yaml'
       - '.github/workflows/daml.yml'
   pull_request:
     branches: [main]
@@ -33,9 +36,12 @@ on:
       - 'packages/daml/**'
       - 'scripts/fetch-v2-dars.mjs'
       - 'scripts/build-network-dar.mjs'
+      - 'scripts/provision-concordia.sh'
       - 'scripts/check-daml-upgrade.sh'
       - 'scripts/v2-dar-pins.json'
       - 'scripts/test-all-daml.sh'
+      - 'scripts/test-daml-concordia.sh'
+      - 'multi-package.concordia.yaml'
       - '.github/workflows/daml.yml'
   workflow_dispatch:
     inputs:
@@ -62,25 +68,33 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install Daml SDK
-        # Pin the SDK version and the installer itself: fetch the script,
-        # verify its sha256 against the expected digest, then run it with the
-        # explicit version so it never resolves the moving "latest" channel.
-        # Bump DAML_SDK_VERSION / DAML_INSTALLER_SHA256 together on upgrade.
+      - name: Install pinned DPM and compatible SDK in CI
         env:
-          DAML_SDK_VERSION: '3.4.10'
-          DAML_INSTALLER_SHA256: d3d5527e3d535df2c723d8d2b68d72d224b9e0c74554e38192e1435df5c5b92c
+          DPM_VERSION: '1.0.10'
+          DPM_REGISTRY: https://europe-docker.pkg.dev/v2/da-images/public/components/dpm
         run: |
-          curl -sSL https://get.daml.com/ -o /tmp/daml-install.sh
-          echo "${DAML_INSTALLER_SHA256}  /tmp/daml-install.sh" | sha256sum -c -
-          sh /tmp/daml-install.sh "$DAML_SDK_VERSION"
-          rm -f /tmp/daml-install.sh
-          echo "$HOME/.daml/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          digest="$(curl -fsSL -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$DPM_REGISTRY/manifests/$DPM_VERSION.linux_amd64" | jq -r '.layers[0].digest')"
+          mkdir -p "$HOME/.dpm/bin"
+          curl -fsSL "$DPM_REGISTRY/blobs/$digest" -o "$HOME/.dpm/bin/dpm"
+          chmod +x "$HOME/.dpm/bin/dpm"
+          echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
+          "$HOME/.dpm/bin/dpm" install 3.5.11
+          echo 'DPM_SDK_VERSION=3.5.11' >> "$GITHUB_ENV"
 
-      - name: Verify Daml SDK install
-        run: |
-          daml version
-          ls -la "$HOME/.daml/bin"
+      - name: Checkout pinned Concordia dependency source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: unlockitio/concordia
+          ref: c85bd905703a2e4d7f02ab4ff62a5fdcbb488154
+          path: .concordia-source
+          persist-credentials: false
+
+      - name: Provision mandatory Concordia DARs
+        env:
+          CONCORDIA_SOURCE: ${{ github.workspace }}/.concordia-source
+          CONCORDIA_BUILD_WORK: ${{ runner.temp }}/concordia-build
+        run: bash scripts/provision-concordia.sh
 
       - name: Fetch Splice V2 DARs (source build)
         # Pass the user-controlled input via the environment, not by
@@ -100,18 +114,17 @@ jobs:
           ls -la packages/daml/main/.lib/ | head -20
           test -f packages/daml/main/.lib/splice-api-token-allocation-v2-1.0.0.dar
 
-      - name: Build Daml packages
-        run: |
-          set -e
-          for pkg in interfaces main test scripts; do
-            if [ -f "packages/daml/$pkg/daml.yaml" ]; then
-              echo "=== Building packages/daml/$pkg ==="
-              (cd "packages/daml/$pkg" && daml build)
-            fi
-          done
+      - name: Build ordinary Daml workspace
+        run: dpm build --all
 
       - name: Run Daml tests
         run: bash scripts/test-all-daml.sh
+
+      - name: Test optional owned governance integration
+        env:
+          CONCORDIA_SOURCE: ${{ github.workspace }}/.concordia-source
+          CONCORDIA_TEST_WORK: ${{ runner.temp }}/owned-governance-tests
+        run: bash scripts/test-daml-concordia.sh
 
       - name: Check Daml upgrade compatibility
         run: bash scripts/check-daml-upgrade.sh

@@ -1,0 +1,727 @@
+module Tests.Flow where
+
+import qualified DA.Map as Map
+import qualified DA.Set as Set
+import DA.Time (days, addRelTime)
+import Daml.Script hiding (AnyContractId)
+import Splice.Api.Token.MetadataV1
+import Cap.Core.AuthenticIdV1
+import Cap.Governance.ExecutionV1
+import Cap.Governance.VoteV1
+import Cap.Governance.VotingV1
+import Governance.Rules
+import Governance.VoteRecord hiding (castVote)
+import Governance.Timelock
+import CantonStreams.Interface.Types
+import CantonStreams.Stream.StreamFlow
+import Governance.Consent
+import Governance.Flow
+import Tests.Escrow (ownerRules, noArgs, Ballot(..), proposeRules, acceptRules, assertCannotProposeRules, waitForTimelock)
+
+-- | Test-only delegation: an owner and the operator jointly sign a grant
+-- through sequential consent, so the operator alone can run the native
+-- two-controller top-up or withdrawal in a single-party submission.
+template OperatorGrantRequest
+  with
+    owner : Party
+    operator : Party
+  where
+    signatory owner
+    observer operator
+    choice AcceptOperatorGrant : ContractId OperatorGrant
+      controller operator
+      do create OperatorGrant with owner; operator
+
+template OperatorGrant
+  with
+    owner : Party
+    operator : Party
+  where
+    signatory owner, operator
+    nonconsuming choice TopUpVia : ContractId StreamFlow
+      with flowCid : ContractId StreamFlow; amount : Decimal
+      controller operator
+      do exercise flowCid TopUp_Flow with topUpAmount = amount; settlementReference = "topup-ref"
+    nonconsuming choice WithdrawVia : ContractId StreamFlow
+      with flowCid : ContractId StreamFlow; withdrawTime : Time
+      controller operator
+      do exercise flowCid Withdraw_Flow with withdrawTime; settlementReference = "withdraw-ref"
+
+data FlowEnv = FlowEnv
+  with
+    sender : Party
+    recipient : Party
+    operator : Party
+    outsider : Party
+    flow : StreamFlow
+    rules : ContractId MajorityRules
+    expires : Time
+  deriving (Eq, Show)
+
+-- | The owners agree the two-owner rules; the flow terms name the operator.
+flowSetup : Script FlowEnv
+flowSetup = do
+  sender <- allocateParty "flow-sender"
+  recipient <- allocateParty "flow-recipient"
+  operator <- allocateParty "flow-operator"
+  outsider <- allocateParty "flow-outsider"
+  now <- getTime
+  proposal <- proposeRules sender recipient (ownerRules sender recipient)
+  rules <- acceptRules recipient proposal
+  let flow = StreamFlow with
+        sender; recipient; escrowOperator = operator
+        streamId = "governed-flow"
+        instrumentRef = InstrumentRef with
+          depository = operator; issuer = sender; instrumentId = "TEST-COIN"; instrumentVersion = "1.0"
+        flowRate = 0.0000000001
+        startTime = now
+        fundedAmount = 100.0
+        totalWithdrawn = 0.0
+        status = FlowActive
+        pausedAt = None
+        cumulativePausedDuration = days 0
+        lastSettlementReference = None
+        numIterations = 0
+        observers = []
+  pure FlowEnv with sender; recipient; operator; outsider; flow; rules; expires = addRelTime now (days 40)
+
+identityOf : FlowEnv -> Party -> Text
+identityOf env party = if party == env.sender then "sender" else "recipient"
+
+createTerms : FlowEnv -> FlowTerms
+createTerms env = CreateFlow env.flow
+
+------------------------------------------------------------------------
+-- Story steps: each is one single-party submission
+------------------------------------------------------------------------
+
+proposalOf : FlowEnv -> Party -> Party -> Party -> FlowTerms -> FlowProposal
+proposalOf env proposer accepter finalAccepter terms = FlowProposal with
+  terms; proposer; accepter; finalAccepter; rulesCid = env.rules; expiresAt = env.expires
+
+-- | One party proposes exact terms, naming who accepts and who finalizes.
+proposeFlow : FlowEnv -> Party -> Party -> Party -> FlowTerms -> Script (ContractId FlowProposal)
+proposeFlow env proposer accepter finalAccepter terms =
+  submit proposer $ createCmd (proposalOf env proposer accepter finalAccepter terms)
+
+-- | The second party accepts.
+acceptFlow : Party -> ContractId FlowProposal -> Script (ContractId FlowAcceptedProposal)
+acceptFlow party proposal = submit party $ exerciseCmd proposal AcceptFlowProposal
+
+-- | The third party finalizes: the action is now signed by all three.
+finalizeFlow : Party -> ContractId FlowAcceptedProposal -> Script (ContractId FlowAction)
+finalizeFlow party accepted = submit party $ exerciseCmd accepted FinalizeFlowProposal
+
+withdrawProposal : Party -> ContractId FlowProposal -> Script ()
+withdrawProposal party proposal = submit party $ exerciseCmd proposal WithdrawFlowProposal
+
+withdrawAccepted : Party -> ContractId FlowAcceptedProposal -> Script ()
+withdrawAccepted party accepted = submit party $ exerciseCmd accepted (WithdrawAcceptedFlowProposal party)
+
+-- | Sequential three-party consent: propose, accept, finalize.
+consentBy : FlowEnv -> Party -> Party -> Party -> FlowTerms -> Script (ContractId FlowAction)
+consentBy env proposer accepter finalAccepter terms = do
+  proposal <- proposeFlow env proposer accepter finalAccepter terms
+  accepted <- acceptFlow accepter proposal
+  finalizeFlow finalAccepter accepted
+
+-- | Sender proposes, recipient accepts, operator finalizes.
+consent : FlowEnv -> FlowTerms -> Script (ContractId FlowAction)
+consent env = consentBy env env.sender env.recipient env.operator
+
+termTargets : FlowTerms -> Map.Map AuthenticId AnyContractId
+termTargets (CreateFlow _) = Map.empty
+termTargets (StopFlow cid flow _ _ _ _ _) = Map.singleton (flowTargetId flow) (coerceContractId cid)
+
+openVoteCmd : FlowEnv -> Party -> Text -> ContractId FlowAction -> Map.Map AuthenticId AnyContractId
+  -> Commands MajorityRules_RequestDecisionResult
+openVoteCmd env actor requester action targets = exerciseCmd env.rules MajorityRules_RequestDecision with
+  actor; requester
+  votableCid = toInterfaceContractId action
+  targetCids = targets
+  timelocked = True
+  reason = Reason with url = "https://example.com/flow"; body = "flow"
+
+-- | An owner opens the vote: one vote record per owner, timelocked execution.
+openVote : FlowEnv -> Party -> ContractId FlowAction -> FlowTerms -> Script (DecisionInfo, ContractId FlowAction)
+openVote env actor action terms = do
+  result <- submit actor (openVoteCmd env actor (identityOf env actor) action (termTargets terms))
+  case result.decision.trackingCid of
+    Some cid -> pure (result.decision, coerceContractId cid)
+    None -> abort "the decision must be named by the opened action"
+
+records : Party -> DecisionInfo -> Script [ContractId VoteRecord]
+records party decision = do
+  rows <- query @PrivateVoteRecord party
+  pure [toInterfaceContractId cid | (cid, record) <- rows, record.decision == decision]
+
+ownVoteRecord : DecisionInfo -> Party -> Text -> Script (ContractId PrivateVoteRecord)
+ownVoteRecord decision viewer identity = do
+  rows <- query @PrivateVoteRecord viewer
+  case [cid | (cid, r) <- rows, r.decision == decision, r.voter == identity] of
+    [cid] -> pure cid
+    found -> abort ("expected one vote record for " <> identity <> ", found " <> show (length found))
+
+voteCmd : FlowEnv -> Party -> Text -> ContractId PrivateVoteRecord -> Ballot -> Commands Voting_CastVoteResult
+voteCmd env actor identity record ballot = exerciseCmd (toInterfaceContractId @Voting env.rules) Voting_CastVote with
+  actor; identity; voteRecordCid = toInterfaceContractId record
+  vote = Voted (AV_Bool (ballot == Approve)); reason = None; extraArgs = noArgs
+
+-- | The owner votes on its own vote record, in its own submission.
+castVote : FlowEnv -> DecisionInfo -> Party -> Ballot -> Script ()
+castVote env decision party ballot = do
+  record <- ownVoteRecord decision party (identityOf env party)
+  _ <- submit party (voteCmd env party (identityOf env party) record ballot)
+  pure ()
+
+-- | Both owners approve, each in its own submission.
+bothApprove : FlowEnv -> DecisionInfo -> Script ()
+bothApprove env decision = do
+  castVote env decision env.sender Approve
+  castVote env decision env.recipient Approve
+
+-- | The decision's vote records, one per owner.
+voteRecordsOf : FlowEnv -> DecisionInfo -> Script [ContractId VoteRecord]
+voteRecordsOf env decision = do
+  shards <- records env.sender decision
+  assertMsg ("expected one vote record per owner (2), found " <> show (length shards)) (length shards == 2)
+  pure shards
+
+resolveCmd : Party -> ContractId FlowAction -> FlowTerms -> [ContractId VoteRecord] -> Commands (Optional (ContractId Timelock))
+resolveCmd actor action terms shards = exerciseCmd action ResolveFlowAction with
+  actor; voteRecordCids = shards; targetCids = termTargets terms; extraArgs = noArgs
+
+-- | An owner resolves an approved decision and gets the operator-only timelock.
+resolveDecision : FlowEnv -> Party -> ContractId FlowAction -> FlowTerms -> DecisionInfo -> Script (ContractId Timelock)
+resolveDecision env actor action terms decision = do
+  shards <- voteRecordsOf env decision
+  result <- submit actor (resolveCmd actor action terms shards)
+  case result of
+    Some lock -> do
+      assertVoteRecordsConsumed env decision
+      pure lock
+    None -> abort "expected an approved decision"
+
+-- | An owner resolves a decision that did not pass.
+resolveNotApproved : Party -> ContractId FlowAction -> FlowTerms -> [ContractId VoteRecord] -> Script ()
+resolveNotApproved actor action terms shards = do
+  result <- submit actor (resolveCmd actor action terms shards)
+  assertMsg "the decision must not be approved" (result == None)
+
+-- | Wait until the vote deadline has passed.
+waitPastVotingDeadline : FlowEnv -> Script ()
+waitPastVotingDeadline _ = passTime (days 2)
+
+-- | Wait until the timelock's execution window has closed.
+waitPastExpiry : FlowEnv -> Script ()
+waitPastExpiry _ = passTime (days 5)
+
+lockCmd : Party -> ContractId Timelock -> FlowTerms -> Commands Timelock_ExecuteResult
+lockCmd actor cid terms = exerciseCmd cid Timelock_Execute with
+  actors = [actor]; targetCids = termTargets terms; extraArgs = noArgs
+
+-- | The operator, the only executor, executes the approved action.
+operatorExecutes : FlowEnv -> ContractId Timelock -> FlowTerms -> Script Timelock_ExecuteResult
+operatorExecutes env lock terms = submit env.operator (lockCmd env.operator lock terms)
+
+withdrawAction : Party -> ContractId FlowAction -> Script ()
+withdrawAction party action = submit party $ exerciseCmd action (WithdrawFlowAction party)
+
+cancelExecution : Party -> ContractId FlowAction -> ContractId Timelock -> Script ()
+cancelExecution party action lock = submit party $ exerciseCmd action CancelFlowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock; extraArgs = noArgs
+
+expireExecution : Party -> ContractId FlowAction -> ContractId Timelock -> Script ()
+expireExecution party action lock = submit party $ exerciseCmd action ExpireFlowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock
+
+flowOf : FlowEnv -> ContractId StreamFlow -> Script StreamFlow
+flowOf env cid = do
+  found <- queryContractId env.sender cid
+  case found of
+    Some flow -> pure flow
+    None -> abort "the flow is not active"
+
+-- | Stop terms with the native Stop_Flow settlement formula.
+stopTermsFor : ContractId StreamFlow -> StreamFlow -> Time -> FlowTerms
+stopTermsFor cid flow stopTime =
+  let elapsed = flowElapsedMicros flow.startTime flow.cumulativePausedDuration flow.status flow.pausedAt stopTime
+      owed = flowWithdrawable (flowAccrued flow.flowRate elapsed) flow.fundedAmount flow.totalWithdrawn
+      refund = max 0.0 (flow.fundedAmount - flow.totalWithdrawn - owed)
+  in StopFlow with
+       flowCid = cid; flow; stopTime
+       recipientSettlement = owed; senderRefund = refund
+       recipientSettlementReference = Some "recipient-ref"; senderRefundReference = Some "refund-ref"
+
+-- | The full governed creation, for stories that need an existing flow.
+governedCreate : FlowEnv -> Script (ContractId StreamFlow)
+governedCreate env = do
+  let terms = createTerms env
+  action <- consent env terms
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.recipient action terms decision
+  waitForTimelock
+  result <- operatorExecutes env lock terms
+  let [created] = result.created
+  pure (coerceContractId created)
+
+-- | A stop of the current flow, consented, voted and resolved, ready for the operator.
+approvedStop : FlowEnv -> ContractId StreamFlow -> Script (ContractId FlowAction, ContractId Timelock, FlowTerms)
+approvedStop env cid = do
+  now <- getTime
+  flow <- flowOf env cid
+  let terms = stopTermsFor cid flow now
+  action <- consent env terms
+  (decision, action) <- openVote env env.recipient action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  pure (action, lock, terms)
+
+grant : FlowEnv -> Party -> Script (ContractId OperatorGrant)
+grant env owner = do
+  req <- submit owner $ createCmd OperatorGrantRequest with owner; operator = env.operator
+  submit env.operator $ exerciseCmd req AcceptOperatorGrant
+
+noPrep : FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)
+noPrep _ cid = pure cid
+
+pauseNow : FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)
+pauseNow env cid = do
+  now <- getTime
+  submit env.sender $ exerciseCmd cid Pause_Flow with pauseTime = now
+
+resumeNow : FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)
+resumeNow env cid = do
+  now <- getTime
+  submit env.sender $ exerciseCmd cid Resume_Flow with resumeTime = now
+
+topUpViaOperator : FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)
+topUpViaOperator env cid = do
+  g <- grant env env.sender
+  submit env.operator $ exerciseCmd g TopUpVia with flowCid = cid; amount = 5.0
+
+withdrawViaOperator : FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)
+withdrawViaOperator env cid = do
+  g <- grant env env.recipient
+  now <- getTime
+  submit env.operator $ exerciseCmd g WithdrawVia with flowCid = cid; withdrawTime = now
+
+------------------------------------------------------------------------
+-- Named outcome assertions
+------------------------------------------------------------------------
+
+-- | Exactly one flow exists, equal to the consented terms.
+assertFlowCreated : FlowEnv -> Script (ContractId StreamFlow)
+assertFlowCreated env = do
+  rows <- query @StreamFlow env.operator
+  case rows of
+    [(cid, created)] -> do
+      assertMsg "the flow equals the consented terms" (created == env.flow)
+      pure cid
+    _ -> abort ("expected exactly one flow, found " <> show (length rows))
+
+-- | The stop terms carry the native settlement and refund amounts.
+assertStopTerms : FlowTerms -> Decimal -> Decimal -> Script ()
+assertStopTerms terms settlement refund = case terms of
+  StopFlow _ _ _ owed returned _ _ -> do
+    assertMsg ("recipient settlement is " <> show settlement) (owed == settlement)
+    assertMsg ("sender refund is " <> show refund) (returned == refund)
+  _ -> abort "expected stop terms"
+
+assertFlowIsStopped : FlowEnv -> Script ()
+assertFlowIsStopped env = do
+  rows <- query @StreamFlow env.sender
+  case rows of
+    [(_, stopped)] -> assertMsg "the flow is stopped" (stopped.status == FlowStopped)
+    _ -> abort ("expected exactly one flow, found " <> show (length rows))
+
+-- | The flow is stopped with the settlement paid out and the refund recorded.
+assertFlowSettled : FlowEnv -> Decimal -> Text -> Script ()
+assertFlowSettled env settled reference = do
+  assertFlowIsStopped env
+  [(_, stopped)] <- query @StreamFlow env.sender
+  assertMsg ("recipient withdrew " <> show settled) (stopped.totalWithdrawn == settled)
+  assertMsg "nothing else stays funded" (stopped.fundedAmount == settled)
+  assertMsg "the refund reference is recorded" (stopped.lastSettlementReference == Some reference)
+
+assertFlowUnchanged : Party -> ContractId StreamFlow -> StreamFlow -> Script ()
+assertFlowUnchanged viewer cid expected = do
+  found <- queryContractId viewer cid
+  assertMsg "the flow is unchanged" (found == Some expected)
+
+assertFlowNotStopped : StreamFlow -> Script ()
+assertFlowNotStopped flow = assertMsg "the flow is not stopped" (flow.status /= FlowStopped)
+
+assertNoFlow : Party -> Script ()
+assertNoFlow viewer = do
+  rows <- query @StreamFlow viewer
+  assertMsg "no flow exists" (null rows)
+
+assertNoFlowAction : Party -> Script ()
+assertNoFlowAction viewer = do
+  rows <- query @FlowAction viewer
+  assertMsg "no flow action exists" (null rows)
+
+assertFlowActionCount : Party -> Int -> Script ()
+assertFlowActionCount viewer n = do
+  rows <- query @FlowAction viewer
+  assertMsg ("exactly " <> show n <> " flow action(s) exist") (length rows == n)
+
+assertFlowActionStores : Party -> ContractId FlowAction -> FlowTerms -> Script ()
+assertFlowActionStores viewer action terms = do
+  found <- queryContractId viewer action
+  case found of
+    Some stored -> assertMsg "the action stores exactly the proposed terms" (stored.terms == terms)
+    None -> abort "the action is not active"
+
+assertActionActive : Party -> ContractId FlowAction -> Script ()
+assertActionActive viewer action = do
+  found <- queryContractId viewer action
+  assertMsg "the action is still active" (found /= None)
+
+assertTimelockCount : Party -> Int -> Script ()
+assertTimelockCount viewer n = do
+  rows <- query @MajorityTimelock viewer
+  assertMsg ("exactly " <> show n <> " timelock(s) exist") (length rows == n)
+
+assertVoteRecordsConsumed : FlowEnv -> DecisionInfo -> Script ()
+assertVoteRecordsConsumed env decision = do
+  remaining <- records env.sender decision
+  assertMsg "the vote records are consumed" (null remaining)
+
+assertSeesNoVoteRecords : Party -> Script ()
+assertSeesNoVoteRecords party = do
+  rows <- query @PrivateVoteRecord party
+  assertMsg "the party sees no vote record" (null rows)
+
+assertCannotPropose : FlowEnv -> Party -> Party -> Party -> FlowTerms -> Script ()
+assertCannotPropose env proposer accepter finalAccepter terms =
+  submitMustFail proposer $ createCmd (proposalOf env proposer accepter finalAccepter terms)
+
+assertCannotAccept : Party -> ContractId FlowProposal -> Script ()
+assertCannotAccept party proposal = submitMustFail party $ exerciseCmd proposal AcceptFlowProposal
+
+assertCannotFinalize : Party -> ContractId FlowAcceptedProposal -> Script ()
+assertCannotFinalize party accepted = submitMustFail party $ exerciseCmd accepted FinalizeFlowProposal
+
+assertCannotWithdrawProposal : Party -> ContractId FlowProposal -> Script ()
+assertCannotWithdrawProposal party proposal = submitMustFail party $ exerciseCmd proposal WithdrawFlowProposal
+
+assertCannotWithdrawAccepted : Party -> ContractId FlowAcceptedProposal -> Script ()
+assertCannotWithdrawAccepted party accepted =
+  submitMustFail party $ exerciseCmd accepted (WithdrawAcceptedFlowProposal party)
+
+-- | The submitter cannot withdraw the action, naming the given actor.
+assertCannotWithdrawAs : Party -> Party -> ContractId FlowAction -> Script ()
+assertCannotWithdrawAs submitter actor action = submitMustFail submitter $ exerciseCmd action (WithdrawFlowAction actor)
+
+assertCannotOpenVote : FlowEnv -> Party -> Text -> ContractId FlowAction -> Script ()
+assertCannotOpenVote env party requester action = submitMustFail party (openVoteCmd env party requester action Map.empty)
+
+-- | The party cannot vote as the given owner identity.
+assertCannotVoteAs : FlowEnv -> Party -> Text -> DecisionInfo -> Script ()
+assertCannotVoteAs env party identity decision = do
+  record <- ownVoteRecord decision env.sender identity
+  submitMustFail party (voteCmd env party identity record Approve)
+
+assertCannotResolve : Party -> ContractId FlowAction -> FlowTerms -> [ContractId VoteRecord] -> Script ()
+assertCannotResolve party action terms shards = submitMustFail party (resolveCmd party action terms shards)
+
+executeCmd : Party -> ContractId FlowAction -> FlowTerms -> Commands ExternalAction_ExecuteResult
+executeCmd actor cid terms = exerciseCmd (toInterfaceContractId @ExternalAction cid) ExternalAction_Execute with
+  actors = [actor]; targetCids = termTargets terms
+  actionInput = None; snapshots = Map.empty; extraArgs = noArgs
+
+-- | The party cannot execute the action directly.
+assertCannotExecute : Party -> ContractId FlowAction -> FlowTerms -> Script ()
+assertCannotExecute party action terms = submitMustFail party (executeCmd party action terms)
+
+assertCannotExecuteTimelock : Party -> ContractId Timelock -> FlowTerms -> Script ()
+assertCannotExecuteTimelock party lock terms = submitMustFail party (lockCmd party lock terms)
+
+-- | The operator cannot point the timelock at the replacement flow.
+assertCannotExecuteRetargeted : FlowEnv -> ContractId Timelock -> ContractId StreamFlow -> StreamFlow -> Script ()
+assertCannotExecuteRetargeted env lock replacement current = submitMustFail env.operator $ exerciseCmd lock Timelock_Execute with
+  actors = [env.operator]
+  targetCids = Map.singleton (flowTargetId current) (coerceContractId replacement)
+  extraArgs = noArgs
+
+assertCannotCancelExecution : Party -> ContractId FlowAction -> ContractId Timelock -> Script ()
+assertCannotCancelExecution party action lock = submitMustFail party $ exerciseCmd action CancelFlowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock; extraArgs = noArgs
+
+assertCannotExpireYet : Party -> ContractId FlowAction -> ContractId Timelock -> Script ()
+assertCannotExpireYet party action lock = submitMustFail party $ exerciseCmd action ExpireFlowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock
+
+------------------------------------------------------------------------
+-- Stories
+------------------------------------------------------------------------
+
+-- | Governed creation and governed stop of a flow, executed by the operator.
+governedCreateAndStop : Script ()
+governedCreateAndStop = do
+  env <- flowSetup
+  let terms = createTerms env
+  -- 1. Sender proposes the flow action
+  proposal <- proposeFlow env env.sender env.recipient env.operator terms
+  -- 2. Recipient accepts
+  accepted <- acceptFlow env.recipient proposal
+  -- 3. Operator finalizes: the action is signed by all three
+  action <- finalizeFlow env.operator accepted
+  assertCannotExecute env.operator action terms
+  assertCannotExecute env.sender action terms
+  -- 4. Sender opens the vote
+  (decision, action) <- openVote env env.sender action terms
+  assertCannotExecute env.operator action terms
+  -- 5. Sender votes
+  castVote env decision env.sender Approve
+  -- 6. Recipient votes
+  castVote env decision env.recipient Approve
+  assertCannotResolve env.operator action terms []
+  -- 7. Recipient resolves the decision
+  lock <- resolveDecision env env.recipient action terms decision
+  assertCannotExecute env.operator action terms
+  assertCannotExecuteTimelock env.operator lock terms
+  -- 8. Operator executes once the timelock opens; the owners cannot
+  waitForTimelock
+  assertCannotExecuteTimelock env.sender lock terms
+  assertCannotExecuteTimelock env.recipient lock terms
+  _ <- operatorExecutes env lock terms
+  assertCannotExecuteTimelock env.operator lock terms
+  assertNoFlowAction env.operator
+  flowCid <- assertFlowCreated env
+  -- Stop: the same consent and vote, bound to this flow and its native amounts
+  (stop, stopLock, stopTerms) <- approvedStop env flowCid
+  assertStopTerms stopTerms 17.28 82.72
+  assertCannotExecute env.operator stop stopTerms
+  assertCannotExecuteTimelock env.operator stopLock stopTerms
+  waitForTimelock
+  assertCannotExecuteTimelock env.sender stopLock stopTerms
+  _ <- operatorExecutes env stopLock stopTerms
+  -- Outcome: 17.28 settled to the recipient, the rest refunded to the sender
+  assertFlowSettled env 17.28 "refund-ref"
+  assertNoFlowAction env.operator
+
+-- | Rule: the action needs all three parties' consent, in order, each exactly once.
+threePartyConsent : Script ()
+threePartyConsent = do
+  env <- flowSetup
+  let terms = createTerms env
+  assertCannotPropose env env.outsider env.recipient env.operator terms
+  assertCannotPropose env env.sender env.recipient env.outsider terms
+  assertCannotPropose env env.sender env.recipient env.recipient terms
+  -- 1. Operator proposes
+  proposal <- proposeFlow env env.operator env.sender env.recipient terms
+  assertCannotAccept env.operator proposal
+  assertCannotAccept env.recipient proposal
+  assertCannotAccept env.outsider proposal
+  -- 2. Sender accepts, once
+  accepted <- acceptFlow env.sender proposal
+  assertCannotAccept env.sender proposal
+  assertNoFlowAction env.sender
+  assertCannotFinalize env.sender accepted
+  assertCannotFinalize env.operator accepted
+  assertCannotFinalize env.outsider accepted
+  assertNoFlowAction env.operator
+  -- 3. Recipient finalizes, once
+  action <- finalizeFlow env.recipient accepted
+  assertCannotFinalize env.recipient accepted
+  assertFlowActionStores env.operator action terms
+  -- Only the proposer withdraws a proposal, and a withdrawn proposal cannot advance
+  withdrawn <- proposeFlow env env.recipient env.operator env.sender terms
+  assertCannotWithdrawProposal env.operator withdrawn
+  withdrawProposal env.recipient withdrawn
+  assertCannotAccept env.operator withdrawn
+  -- Only a party that signed an accepted proposal withdraws it
+  partial <- proposeFlow env env.sender env.operator env.recipient terms
+  half <- acceptFlow env.operator partial
+  assertCannotWithdrawAccepted env.recipient half
+  withdrawAccepted env.operator half
+  assertCannotFinalize env.recipient half
+  assertFlowActionCount env.sender 1
+  -- The operator can never be a voter
+  assertCannotProposeRules env.sender env.recipient
+    ((ownerRules env.sender env.recipient) with
+      voters = Map.fromList
+        [ ("sender", Voter 1.0 (Set.singleton env.sender))
+        , ("operator", Voter 1.0 (Set.singleton env.operator)) ])
+
+-- | Rule: a stop with a wrong refund fails at execution and rolls back; the correct stop still works.
+wrongSettlementRollsBack : Script ()
+wrongSettlementRollsBack = do
+  env <- flowSetup
+  flowCid <- governedCreate env
+  now <- getTime
+  flow <- flowOf env flowCid
+  let terms = case stopTermsFor flowCid flow now of
+        StopFlow c f st owed refund rr sr -> StopFlow c f st owed (refund + 1.0) rr sr
+        t -> t
+  action <- consent env terms
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  waitForTimelock
+  assertCannotExecuteTimelock env.operator lock terms
+  assertFlowUnchanged env.sender flowCid flow
+  assertFlowActionCount env.operator 1
+  (_, goodLock, goodTerms) <- approvedStop env flowCid
+  waitForTimelock
+  _ <- operatorExecutes env goodLock goodTerms
+  assertFlowIsStopped env
+
+-- | Rule: one approval cannot pass; after the deadline it closes without acceptance and ends the action.
+singleApprovalInsufficient : Script ()
+singleApprovalInsufficient = do
+  env <- flowSetup
+  let terms = createTerms env
+  action <- consent env terms
+  (decision, action) <- openVote env env.sender action terms
+  castVote env decision env.sender Approve
+  shards <- voteRecordsOf env decision
+  assertCannotResolve env.sender action terms shards
+  waitPastVotingDeadline env
+  resolveNotApproved env.sender action terms shards
+  assertNoFlowAction env.operator
+  assertCannotExecute env.operator action terms
+  assertNoFlow env.operator
+
+-- | Rule: one rejection closes the decision at once and ends the action.
+rejectionClosesImmediately : Script ()
+rejectionClosesImmediately = do
+  env <- flowSetup
+  let terms = createTerms env
+  action <- consent env terms
+  (decision, action) <- openVote env env.sender action terms
+  castVote env decision env.sender Reject
+  shards <- voteRecordsOf env decision
+  resolveNotApproved env.recipient action terms shards
+  assertNoFlowAction env.operator
+  assertCannotExecute env.operator action terms
+  assertCannotResolve env.sender action terms shards
+  assertNoFlow env.operator
+
+-- | Rule: the operator cannot open a vote, see vote records, vote, or resolve.
+operatorExcludedFromVoting : Script ()
+operatorExcludedFromVoting = do
+  env <- flowSetup
+  let terms = createTerms env
+  action <- consent env terms
+  assertCannotOpenVote env env.operator "operator" action
+  (decision, action) <- openVote env env.recipient action terms
+  assertSeesNoVoteRecords env.operator
+  assertCannotVoteAs env env.operator "sender" decision
+  bothApprove env decision
+  shards <- voteRecordsOf env decision
+  assertCannotResolve env.operator action terms shards
+  _ <- resolveDecision env env.sender action terms decision
+  pure ()
+
+-- | Rule: an approved stop is bound to the exact flow CID; after a native change it fails and never retargets.
+staleAfter : (FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow))
+  -> (FlowEnv -> ContractId StreamFlow -> Script (ContractId StreamFlow)) -> Script ()
+staleAfter prepare mutate = do
+  env <- flowSetup
+  created <- governedCreate env
+  cid <- prepare env created
+  (action, lock, terms) <- approvedStop env cid
+  waitForTimelock
+  replacement <- mutate env cid
+  current <- flowOf env replacement
+  assertCannotExecuteTimelock env.operator lock terms
+  assertCannotExecuteRetargeted env lock replacement current
+  assertFlowUnchanged env.sender replacement current
+  assertFlowNotStopped current
+  assertTimelockCount env.operator 1
+  assertActionActive env.operator action
+
+staleAfterTopUp : Script ()
+staleAfterTopUp = staleAfter noPrep topUpViaOperator
+
+staleAfterWithdraw : Script ()
+staleAfterWithdraw = staleAfter noPrep withdrawViaOperator
+
+staleAfterPause : Script ()
+staleAfterPause = staleAfter noPrep pauseNow
+
+staleAfterResume : Script ()
+staleAfterResume = staleAfter pauseNow resumeNow
+
+-- | Rule: an owner cancels an approved action and the operator cannot; after the window closes the action expires.
+cancelAndExpire : Script ()
+cancelAndExpire = do
+  env <- flowSetup
+  let terms = createTerms env
+  action <- consent env terms
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  assertCannotCancelExecution env.operator action lock
+  cancelExecution env.recipient action lock
+  waitForTimelock
+  assertCannotExecuteTimelock env.operator lock terms
+  assertNoFlowAction env.operator
+  action2 <- consent env terms
+  (decision2, action2) <- openVote env env.recipient action2 terms
+  bothApprove env decision2
+  lock2 <- resolveDecision env env.recipient action2 terms decision2
+  assertCannotExpireYet env.operator action2 lock2
+  waitPastExpiry env
+  expireExecution env.operator action2 lock2
+  assertCannotExecuteTimelock env.operator lock2 terms
+  assertNoFlowAction env.operator
+  assertNoFlow env.operator
+
+-- | Rule: any action party can withdraw a consented action and an outsider cannot; a withdrawn action is inert.
+withdrawFlowActionChecks : Script ()
+withdrawFlowActionChecks = do
+  env <- flowSetup
+  let terms = createTerms env
+  action <- consent env terms
+  assertCannotWithdrawAs env.outsider env.outsider action
+  assertCannotWithdrawAs env.operator env.outsider action
+  assertActionActive env.operator action
+  withdrawAction env.operator action
+  assertNoFlowAction env.operator
+  assertCannotWithdrawAs env.sender env.sender action
+  assertCannotOpenVote env env.sender "sender" action
+  assertCannotResolve env.sender action terms []
+  assertCannotExecute env.operator action terms
+  other <- consent env terms
+  (decision, other) <- openVote env env.sender other terms
+  bothApprove env decision
+  lock <- resolveDecision env env.recipient other terms decision
+  waitForTimelock
+  withdrawAction env.sender other
+  assertCannotExecuteTimelock env.operator lock terms
+  assertNoFlow env.operator
+  control <- consent env terms
+  withdrawAction env.recipient control
+  assertNoFlowAction env.operator
+
+--------
+-- Decision identity
+--------
+
+-- | Rule: a flow action is opened by its request, names the decision, and cannot be opened again.
+flowDecisionNamedByAction : Script ()
+flowDecisionNamedByAction = do
+  env <- flowSetup
+  let terms = createTerms env
+  -- 1. The three parties consent to the action
+  proposed <- consent env terms
+  -- 2. Sender opens the vote, which opens the action
+  (decision, action) <- openVote env env.sender proposed terms
+  assertMsg "the decision is named by the opened action" (decision.trackingCid == Some (coerceContractId action))
+  assertFlowActionCount env.operator 1
+  assertCannotOpenVote env env.sender "sender" proposed
+  assertCannotOpenVote env env.recipient "recipient" action
+  -- 3. Both owners approve, and the recipient resolves
+  bothApprove env decision
+  lock <- resolveDecision env env.recipient action terms decision
+  -- 4. The operator executes the opened action after the timelock opens
+  waitForTimelock
+  _ <- operatorExecutes env lock terms
+  _ <- assertFlowCreated env
+  assertNoFlowAction env.operator

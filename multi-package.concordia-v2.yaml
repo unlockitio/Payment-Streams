@@ -1,0 +1,5 @@
+# Independent optional V2 feasibility tests. The runner provisions hash- and
+# package-id-pinned Splice API, utils and test-token DARs into this package's
+# ignored .lib. No main, interfaces or integration build artifacts are needed.
+packages:
+  - packages/daml/concordia-v2-test

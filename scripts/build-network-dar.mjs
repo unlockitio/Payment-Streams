@@ -120,6 +120,20 @@ const args = parseArgs(process.argv);
 const tool = resolveDamlTool();
 const expectedDependencies = [];
 
+if (process.env.CONCORDIA_SOURCE) {
+  run('bash', [resolve(root, 'scripts/provision-concordia.sh')], { cwd: root });
+}
+for (const [filename, packageId] of [
+  ['cap-core-authentic-id-v1-0.1.0.dar', 'f9d22c9f3fa5a72abc0a4db38c1148ed86ee88cb1df57657938ec1d39324e1d5'],
+  ['cap-governance-execution-v1-0.1.0.dar', 'cc925db1f2085b3c7199417d971a3802f730da3fb2d43e470fe306ffe85c0d63'],
+]) {
+  const source = resolve(libDir, filename);
+  if (!existsSync(source)) throw new Error('Run scripts/provision-concordia.sh before the network build');
+  const dependency = mainPackage(inspectDar(tool, source));
+  if (dependency.packageId !== packageId) throw new Error(`Unpinned Concordia dependency: ${source}`);
+  expectedDependencies.push({ ...dependency, sha256: sha256(source) });
+}
+
 mkdirSync(libDir, { recursive: true });
 for (const [expectedName, filename] of requiredTokenDars) {
   const source = resolve(args.officialDir, filename);

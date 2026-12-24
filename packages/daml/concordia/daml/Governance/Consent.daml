@@ -1,0 +1,173 @@
+module Governance.Consent where
+
+import qualified DA.Map as Map
+import qualified DA.Set as Set
+import DA.Set (Set)
+import Splice.Api.Token.MetadataV1 (AnyContractId, ExtraArgs, emptyMetadata)
+import Cap.Governance.ExecutionV1
+import Cap.Governance.VoteV1
+import Cap.Governance.VotingV1
+import Governance.Rules
+import Governance.Timelock
+import Governance.VoteRecord (PrivateVoteRecord(..))
+import Cap.Core.AuthenticIdV1 (AuthenticId)
+import Governance.Votable
+import CantonStreams.Interface.Types
+import CantonStreams.Stream.Escrow
+import CantonStreams.Settlement.Adapter
+
+-- | The electorate is exactly the two owners, one acting party each, with
+-- equal positive weight, and the owners are the resolver authorities.
+ownerElectorate : Set Party -> MajorityRules -> Bool
+ownerElectorate ownerSet rules =
+  Set.size ownerSet == 2
+    && rules.resolverId.authorities == ownerSet
+    && case Map.values rules.voters of
+         [a, b] -> a.weight == b.weight && a.weight > 0.0
+           && Set.size a.parties == 1 && Set.size b.parties == 1
+           && Set.union a.parties b.parties == ownerSet
+         _ -> False
+
+template MajorityRulesProposal
+  with
+    proposer : Party
+    accepter : Party
+    rules : MajorityRules
+  where
+    signatory proposer
+    observer accepter
+    ensure proposer /= accepter
+      && ownerElectorate (Set.fromList [proposer, accepter]) rules
+
+    choice AcceptMajorityRulesProposal : ContractId MajorityRules
+      controller accepter
+      do create rules
+
+    choice WithdrawMajorityRulesProposal : ()
+      controller proposer
+      do pure ()
+
+data EscrowTerms = CreateEscrow StreamConfig | CancelEscrow with streamCid : ContractId StreamEscrow; config : StreamConfig
+  deriving (Eq, Show)
+
+owners : EscrowTerms -> [Party]
+owners terms = let cfg = termsConfig terms in [cfg.sender, cfg.recipient]
+
+termsConfig : EscrowTerms -> StreamConfig
+termsConfig (CreateEscrow cfg) = cfg
+termsConfig (CancelEscrow _ cfg) = cfg
+
+-- | The owner who did not propose.
+otherOwner : EscrowTerms -> Party -> Party
+otherOwner terms proposer =
+  let cfg = termsConfig terms
+  in if proposer == cfg.sender then cfg.recipient else cfg.sender
+
+-- | An escrow action proposed by one owner. Its effect needs both owners'
+-- authority, which only the genuine MajorityTimelock (signed by the jointly
+-- agreed rules' resolver authorities) supplies after both owners approve.
+template EscrowAction
+  with
+    terms : EscrowTerms
+    proposer : Party
+    expectedAuthorities : Set Party
+    rulesCid : ContractId MajorityRules
+    readers : [Party]
+    expiresAt : Time
+    opened : Bool
+    -- ^ True once a decision request has opened the action.
+  where
+    signatory proposer
+    observer otherOwner terms proposer, readers
+    ensure proposer `elem` owners terms
+      && expectedAuthorities == Set.fromList (owners terms)
+
+    choice WithdrawEscrowAction : ()
+      with owner : Party
+      controller owner
+      do assertMsg "Not an owner" (owner `elem` owners terms)
+
+    nonconsuming choice ResolveEscrowAction : Optional (ContractId Timelock)
+      with
+        actor : Party
+        voteRecordCids : [ContractId VoteRecord]
+        targetCids : Map.Map AuthenticId AnyContractId
+        extraArgs : ExtraArgs
+      controller actor
+      do
+        assertMsg "Not an owner" (actor `elem` owners terms)
+        rules <- fetch rulesCid
+        assertMsg "Rules electorate must be exactly the two owners"
+          (ownerElectorate expectedAuthorities rules)
+        shards <- forA voteRecordCids (fetch . fromInterfaceContractId @PrivateVoteRecord)
+        assertMsg "Wrong action records" (all (\record -> record.actions == [(show terms, toInterfaceContractId self)]) shards)
+        assertMsg "Timelocked decision required" (all (\record -> case record.timing of ET_Timelocked _ -> True; _ -> False) shards)
+        result <- exercise (toInterfaceContractId @Voting rulesCid) Voting_Close with
+          actors = [actor]; voteRecordCids; targetCids; extraArgs
+        case result.result.output of
+          Some (CO_Timelocked cid) -> do
+            lock <- fetch (fromInterfaceContractId @MajorityTimelock cid)
+            assertMsg "Wrong timelock action" (lock.actionCid == toInterfaceContractId self)
+            pure (Some cid)
+          None -> do
+            archive self
+            pure None
+          _ -> abort "Unexpected closing output"
+
+    choice ExpireEscrowExecution : ()
+      with
+        actor : Party
+        timelockCid : ContractId MajorityTimelock
+      controller actor
+      do
+        assertMsg "Not an owner" (actor `elem` owners terms)
+        lock <- fetch timelockCid
+        assertMsg "Wrong timelock" (lock.actionCid == toInterfaceContractId self && lock.resolverId.authorities == expectedAuthorities)
+        _ <- exercise (toInterfaceContractId @Timelock timelockCid) Timelock_Expire with actor
+        pure ()
+
+    interface instance VotableAction for EscrowAction where
+      view = VotableActionView with opened
+      votableAction_openImpl arg = do
+        assertMsg "Complete owner authority required" (Set.fromList arg.actors == expectedAuthorities)
+        assertMsg "The action is already opened" (not opened)
+        toInterfaceContractId <$> create this with opened = True
+
+    interface instance ExternalAction for EscrowAction where
+      view = ExternalActionView with
+        actionId = show terms
+        authorizers = [Set.toList expectedAuthorities]
+        snapshots = case terms of
+          CreateEscrow _ -> Map.empty
+          CancelEscrow cid cfg -> Map.singleton (escrowTargetId cfg)
+            (Snapshot with state = None; cid = Some (coerceContractId cid))
+        meta = emptyMetadata
+      externalAction_readStateImpl targetId targetCid = do
+        stream <- fetch (coerceContractId targetCid : ContractId StreamEscrow)
+        assertMsg "Wrong target identity" (escrowTargetId stream.config == targetId)
+        pure None
+      externalAction_executeImpl actionCid arg = do
+        assertMsg "Complete owner authority required" (Set.fromList arg.actors == expectedAuthorities)
+        assertMsg "The action is not opened" opened
+        assertMsg "Unexpected action input" (arg.actionInput == None)
+        now <- getTime
+        assertMsg "Action expired" (now < expiresAt)
+        archive (fromInterfaceContractId @EscrowAction actionCid)
+        created <- case terms of
+          CreateEscrow cfg -> do
+            assertMsg "Create has no target" (Map.null arg.targetCids && Map.null arg.snapshots)
+            cid <- create StreamEscrow with
+              config = cfg
+              state = initialStreamState
+              escrow = EscrowBalance with amount = cfg.totalDeposited; owner = cfg.sender
+              observers = readers
+            pure [coerceContractId cid]
+          CancelEscrow cid cfg -> do
+            let expected = Map.singleton (escrowTargetId cfg) (coerceContractId cid)
+            assertMsg "Wrong or stale target CID" (arg.targetCids == expected)
+            assertMsg "Unexpected closing snapshots" (Map.null arg.snapshots)
+            stream <- fetch cid
+            assertMsg "Wrong target terms" (stream.config == cfg)
+            _ <- exercise cid MutualCancel_Stream with cancelTime = now
+            pure []
+        pure ExternalAction_ExecuteResult with created; meta = emptyMetadata

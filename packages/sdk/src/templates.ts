@@ -72,6 +72,98 @@ const LOCAL_ASSET_PACKAGE_ID: string =
 const POLICY_PACKAGE_ID: string =
   process.env['CANTON_STREAMS_POLICY_PACKAGE_ID'] ?? MAIN_PACKAGE_ID;
 
+/** Optional Concordia deployment, independent of the main stream package. */
+const CONCORDIA_PACKAGE_ID: string =
+  process.env['CANTON_STREAMS_CONCORDIA_PACKAGE_ID'] ?? 'canton-streams-concordia';
+
+/** Payment Streams-owned voting rules over Concordia core interfaces. */
+export const TEMPLATE_CONCORDIA_RULES: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Rules',
+  entityName: 'MajorityRules',
+};
+
+export const TEMPLATE_CONCORDIA_VOTE_RECORD: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.VoteRecord',
+  entityName: 'PrivateVoteRecord',
+};
+
+export const TEMPLATE_CONCORDIA_TIMELOCK: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Timelock',
+  entityName: 'MajorityTimelock',
+};
+
+export const CONCORDIA_VOTING_CHOICES = {
+  requestDecision: 'MajorityRules_RequestDecision',
+  castVote: 'Voting_CastVote',
+  close: 'Voting_Close',
+  execute: 'Timelock_Execute',
+  cancel: 'Timelock_Cancel',
+  expire: 'Timelock_Expire',
+} as const;
+
+/** Owner proposal binding the complete jointly signed MajorityRules configuration. */
+export const TEMPLATE_CONCORDIA_RULES_PROPOSAL: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Consent',
+  entityName: 'MajorityRulesProposal',
+};
+
+/** Sequential owner consent for the rules configuration. */
+export const CONCORDIA_RULES_CHOICES = {
+  acceptProposal: 'AcceptMajorityRulesProposal',
+  withdrawProposal: 'WithdrawMajorityRulesProposal',
+} as const;
+
+/** Single-use owner-proposed escrow action; supports governed timelock execution and direct joint-owner authority. */
+export const TEMPLATE_CONCORDIA_ESCROW_ACTION: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Consent',
+  entityName: 'EscrowAction',
+};
+
+/** Optional Concordia escrow action lifecycle choices. */
+export const CONCORDIA_ESCROW_CHOICES = {
+  withdrawAction: 'WithdrawEscrowAction',
+  resolveAction: 'ResolveEscrowAction',
+  expireExecution: 'ExpireEscrowExecution',
+} as const;
+
+/** First consent: one of sender, recipient or escrow operator proposes exact flow terms. */
+export const TEMPLATE_CONCORDIA_FLOW_PROPOSAL: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Flow',
+  entityName: 'FlowProposal',
+};
+
+/** Second consent: the proposal after the first acceptance, awaiting the third party. */
+export const TEMPLATE_CONCORDIA_FLOW_ACCEPTED_PROPOSAL: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Flow',
+  entityName: 'FlowAcceptedProposal',
+};
+
+/** Three-party signed, single-use StreamFlow create or stop action. */
+export const TEMPLATE_CONCORDIA_FLOW_ACTION: TemplateId = {
+  packageId: CONCORDIA_PACKAGE_ID,
+  moduleName: 'Governance.Flow',
+  entityName: 'FlowAction',
+};
+
+/** Optional Concordia flow consent and lifecycle choices. */
+export const CONCORDIA_FLOW_CHOICES = {
+  acceptProposal: 'AcceptFlowProposal',
+  withdrawProposal: 'WithdrawFlowProposal',
+  finalizeProposal: 'FinalizeFlowProposal',
+  withdrawAcceptedProposal: 'WithdrawAcceptedFlowProposal',
+  withdrawAction: 'WithdrawFlowAction',
+  resolveAction: 'ResolveFlowAction',
+  cancelExecution: 'CancelFlowExecution',
+  expireExecution: 'ExpireFlowExecution',
+} as const;
+
 // ---------------------------------------------------------------------------
 // Numeric escrow templates
 // ---------------------------------------------------------------------------

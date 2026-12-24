@@ -1,0 +1,844 @@
+module Tests.Escrow where
+
+import DA.Assert ((===))
+import qualified DA.Map as Map
+import qualified DA.Set as Set
+import DA.Time (days, addRelTime)
+import Daml.Script hiding (AnyContractId)
+import Splice.Api.Token.MetadataV1
+import Cap.Core.AuthenticIdV1
+import Cap.Governance.ExecutionV1
+import Cap.Governance.VoteV1
+import Cap.Governance.VotingV1
+import Governance.Rules
+import Governance.VoteRecord hiding (castVote)
+import Governance.Timelock
+import CantonStreams.Interface.Types
+import CantonStreams.Stream.Escrow
+import CantonStreams.Settlement.Adapter (EscrowBalance(..))
+import CantonStreams.Workflow.CreateStream
+import Governance.Consent
+
+template MockVoteRecord
+  with
+    issuer : Party
+    reader : Party
+    recordView : VoteRecordView
+  where
+    signatory issuer
+    observer reader
+    interface instance VoteRecord for MockVoteRecord where
+      view = recordView
+
+data Env = Env
+  with
+    sender : Party
+    recipient : Party
+    outsider : Party
+    cfg : StreamConfig
+    rules : ContractId MajorityRules
+    expires : Time
+  deriving (Eq, Show)
+
+-- | Identity of each owner in the electorate.
+identityOf : Env -> Party -> Text
+identityOf env party = if party == env.sender then "sender" else "recipient"
+
+ownerRules : Party -> Party -> MajorityRules
+ownerRules sender recipient = MajorityRules with
+  resolverId = AuthenticId with authorities = Set.fromList [sender, recipient]; name = "escrow-majority"
+  voters = Map.fromList
+    [ ("sender", Voter 1.0 (Set.singleton sender))
+    , ("recipient", Voter 1.0 (Set.singleton recipient)) ]
+  votingPeriod = days 1
+  timelockDelay = days 1
+  timelockPeriod = days 3
+  maxTextLength = 280
+  meta = emptyMetadata
+
+-- | The owners agree the rules: one proposes, the other accepts.
+setupWith : Bool -> Script Env
+setupWith recipientProposesRules = do
+  sender <- allocateParty "sender"
+  recipient <- allocateParty "recipient"
+  outsider <- allocateParty "outsider"
+  now <- getTime
+  let cfg = StreamConfig with
+        streamId = "governed-escrow"
+        sender; recipient
+        totalDeposited = 100.0
+        startTime = now
+        endTime = addRelTime now (days 20)
+        vestingMode = Linear
+        assetType = LocalToken
+        instrumentRef = None
+        cancellable = False
+        settlementMode = None
+      expires = addRelTime now (days 40)
+      (proposer, accepter) = if recipientProposesRules then (recipient, sender) else (sender, recipient)
+  proposal <- submit proposer $ createCmd MajorityRulesProposal with
+    proposer; accepter; rules = ownerRules sender recipient
+  rules <- submit accepter $ exerciseCmd proposal AcceptMajorityRulesProposal
+  pure Env with sender; recipient; outsider; cfg; rules; expires
+
+setup : Script Env
+setup = setupWith False
+
+noArgs : ExtraArgs
+noArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+data Ballot = Approve | Reject deriving (Eq, Show)
+
+------------------------------------------------------------------------
+-- Story steps: each is one single-party submission
+------------------------------------------------------------------------
+
+actionBy : Env -> Party -> EscrowTerms -> EscrowAction
+actionBy env proposer terms = EscrowAction with
+  terms; proposer; expectedAuthorities = Set.fromList [env.sender, env.recipient]
+  rulesCid = env.rules; readers = []; expiresAt = env.expires; opened = False
+
+-- | One owner proposes exact terms; the other owner observes the action.
+propose : Env -> Party -> EscrowTerms -> Script (ContractId EscrowAction)
+propose env proposer terms = submit proposer $ createCmd (actionBy env proposer terms)
+
+proposeCreateEscrow : Env -> Party -> Script (EscrowTerms, ContractId EscrowAction)
+proposeCreateEscrow env proposer = do
+  let terms = CreateEscrow env.cfg
+  action <- propose env proposer terms
+  pure (terms, action)
+
+proposeCancel : Env -> Party -> ContractId StreamEscrow -> Script (EscrowTerms, ContractId EscrowAction)
+proposeCancel env proposer streamCid = do
+  let terms = CancelEscrow streamCid env.cfg
+  action <- propose env proposer terms
+  pure (terms, action)
+
+termTargets : EscrowTerms -> Map.Map AuthenticId AnyContractId
+termTargets (CreateEscrow _) = Map.empty
+termTargets (CancelEscrow cid cfg) = Map.singleton (escrowTargetId cfg) (coerceContractId cid)
+
+openVoteCmd : Env -> Party -> Text -> ContractId EscrowAction -> EscrowTerms -> Commands MajorityRules_RequestDecisionResult
+openVoteCmd env actor requester action terms = exerciseCmd env.rules MajorityRules_RequestDecision with
+  actor; requester
+  votableCid = toInterfaceContractId action
+  targetCids = termTargets terms
+  timelocked = True
+  reason = Reason with url = "https://example.com/escrow"; body = "escrow"
+
+-- | An owner opens the vote: one vote record per owner, timelocked execution.
+openVote : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> Script (DecisionInfo, ContractId EscrowAction)
+openVote env actor action terms = do
+  result <- submit actor (openVoteCmd env actor (identityOf env actor) action terms)
+  case result.decision.trackingCid of
+    Some cid -> pure (result.decision, coerceContractId cid)
+    None -> abort "the decision must be named by the opened action"
+
+ownVoteRecord : Env -> DecisionInfo -> Party -> Text -> Script (ContractId PrivateVoteRecord, PrivateVoteRecord)
+ownVoteRecord env decision viewer identity = do
+  rows <- query @PrivateVoteRecord viewer
+  case [(cid, r) | (cid, r) <- rows, r.decision == decision, r.voter == identity] of
+    [row] -> pure row
+    found -> abort ("expected one vote record for " <> identity <> ", found " <> show (length found))
+
+voteCmd : Env -> Party -> Text -> ContractId PrivateVoteRecord -> Ballot -> Commands Voting_CastVoteResult
+voteCmd env actor identity record ballot = exerciseCmd (toInterfaceContractId @Voting env.rules) Voting_CastVote with
+  actor; identity; voteRecordCid = toInterfaceContractId record
+  vote = Voted (AV_Bool (ballot == Approve)); reason = None; extraArgs = noArgs
+
+-- | The owner votes on its own vote record, in its own submission.
+castVote : Env -> DecisionInfo -> Party -> Ballot -> Script ()
+castVote env decision party ballot = do
+  (record, _) <- ownVoteRecord env decision party (identityOf env party)
+  _ <- submit party (voteCmd env party (identityOf env party) record ballot)
+  pure ()
+
+-- | Both owners approve, each in its own submission.
+bothApprove : Env -> DecisionInfo -> Script ()
+bothApprove env decision = do
+  castVote env decision env.sender Approve
+  castVote env decision env.recipient Approve
+
+records : Party -> DecisionInfo -> Script [ContractId VoteRecord]
+records owner decision = do
+  rows <- query @PrivateVoteRecord owner
+  pure [toInterfaceContractId cid | (cid, record) <- rows, record.decision == decision]
+
+-- | The decision's open vote records, as both owners see them.
+voteRecordsOf : Env -> DecisionInfo -> Script [ContractId VoteRecord]
+voteRecordsOf env decision = do
+  senderView <- records env.sender decision
+  recipientView <- records env.recipient decision
+  assertMsg "both owners see the same vote records" (senderView == recipientView)
+  assertMsg "one vote record per owner" (length senderView == 2)
+  pure senderView
+
+resolveCmd : Party -> ContractId EscrowAction -> EscrowTerms -> [ContractId VoteRecord] -> Commands (Optional (ContractId Timelock))
+resolveCmd actor action terms shards = exerciseCmd action ResolveEscrowAction with
+  actor; voteRecordCids = shards; targetCids = termTargets terms; extraArgs = noArgs
+
+-- | An owner resolves an approved decision through the genuine Voting_Close
+-- and gets the genuine timelock.
+resolveDecision : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> DecisionInfo -> Script (ContractId Timelock)
+resolveDecision env actor action terms decision = do
+  shards <- voteRecordsOf env decision
+  result <- submit actor (resolveCmd actor action terms shards)
+  case result of
+    Some lock -> do
+      assertVoteRecordsConsumed env decision
+      pure lock
+    None -> abort "expected an approved decision"
+
+-- | An owner resolves a decision that did not pass; returns the consumed records.
+resolveNotApproved : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> DecisionInfo -> Script [ContractId VoteRecord]
+resolveNotApproved env actor action terms decision = do
+  shards <- voteRecordsOf env decision
+  result <- submit actor (resolveCmd actor action terms shards)
+  assertMsg "the decision must not be approved" (result == None)
+  assertVoteRecordsConsumed env decision
+  pure shards
+
+-- | Wait until the genuine timelock opens: vote deadline plus delay.
+waitForTimelock : Script ()
+waitForTimelock = passTime (days 2)
+
+lockCmd : Party -> ContractId Timelock -> EscrowTerms -> Commands Timelock_ExecuteResult
+lockCmd actor cid terms = exerciseCmd cid Timelock_Execute with
+  actors = [actor]; targetCids = termTargets terms; extraArgs = noArgs
+
+-- | An owner executes the approved action through the genuine timelock.
+executeApproved : Env -> Party -> ContractId Timelock -> EscrowTerms -> Script ()
+executeApproved _ party lock terms = do
+  _ <- submit party (lockCmd party lock terms)
+  pure ()
+
+-- | Either owner withdraws a pending or approved action.
+withdraw : Env -> Party -> ContractId EscrowAction -> Script ()
+withdraw _ party action = submit party $ exerciseCmd action WithdrawEscrowAction with owner = party
+
+-- | After the execution window closes, an owner expires the action and its timelock together.
+expireApproved : Env -> Party -> ContractId EscrowAction -> ContractId Timelock -> Script ()
+expireApproved _ party action lock = submit party $ exerciseCmd action ExpireEscrowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock
+
+-- | The full governed creation, for stories that need an existing escrow.
+governedCreate : Env -> Script (ContractId StreamEscrow)
+governedCreate env = do
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  waitForTimelock
+  executeApproved env env.sender lock terms
+  assertEscrowCreated env
+
+-- | Native creation: sender requests, recipient accepts (once).
+nativeFixture : Env -> Script (ContractId StreamEscrow)
+nativeFixture env = do
+  proposal <- submit env.sender $ createCmd CreateStreamRequest with
+    config = env.cfg; depositAmount = env.cfg.totalDeposited; observers = []
+  cid <- submit env.recipient $ exerciseCmd proposal AcceptStream
+  submitMustFail env.recipient $ exerciseCmd proposal AcceptStream
+  pure cid
+
+-- | The recipient withdraws natively, replacing the stream CID.
+withdrawFromStream : Env -> Party -> ContractId StreamEscrow -> Script (ContractId StreamEscrow)
+withdrawFromStream env party cid = do
+  now <- getTime
+  submit party $ exerciseCmd cid Withdraw_Stream with withdrawTime = now
+  streams <- query @StreamEscrow env.sender
+  case streams of
+    [(replacement, _)] -> pure replacement
+    _ -> abort "expected one replacement stream"
+
+------------------------------------------------------------------------
+-- Named outcome assertions
+------------------------------------------------------------------------
+
+-- | Exactly one escrow exists, with the proposed terms and the full deposit.
+assertEscrowCreated : Env -> Script (ContractId StreamEscrow)
+assertEscrowCreated env = do
+  streams <- query @StreamEscrow env.sender
+  case streams of
+    [(cid, stream)] -> do
+      assertMsg "escrow has the proposed terms" (stream.config == env.cfg)
+      assertMsg "escrow holds the full deposit" (stream.escrow.amount == env.cfg.totalDeposited)
+      pure cid
+    _ -> abort ("expected exactly one escrow, found " <> show (length streams))
+
+-- | The one escrow is cancelled: the recipient got its vested amount, nothing is left in escrow.
+assertEscrowCancelled : Env -> Decimal -> Script ()
+assertEscrowCancelled env vested = do
+  streams <- query @StreamEscrow env.sender
+  case streams of
+    [(_, stream)] -> do
+      assertMsg "escrow is cancelled" (stream.state.status == Cancelled)
+      assertMsg ("recipient received " <> show vested) (stream.state.totalWithdrawn == vested)
+      assertMsg "escrow is empty" (stream.escrow.amount == 0.0)
+    _ -> abort ("expected exactly one escrow, found " <> show (length streams))
+
+assertNoEscrow : Env -> Script ()
+assertNoEscrow env = do
+  senderView <- query @StreamEscrow env.sender
+  recipientView <- query @StreamEscrow env.recipient
+  assertMsg "no escrow exists" (null senderView && null recipientView)
+
+assertActionVisibleToBoth : Env -> ContractId EscrowAction -> Script ()
+assertActionVisibleToBoth env action = do
+  senderView <- queryContractId env.sender action
+  recipientView <- queryContractId env.recipient action
+  assertMsg "both owners see the action" (senderView /= None && recipientView /= None)
+
+assertActionArchived : Env -> ContractId EscrowAction -> Script ()
+assertActionArchived env action = do
+  senderView <- queryContractId env.sender action
+  recipientView <- queryContractId env.recipient action
+  assertMsg "the action is archived" (senderView == None && recipientView == None)
+
+-- | The action is the only active escrow action.
+assertActionActive : Env -> ContractId EscrowAction -> Script ()
+assertActionActive env action = do
+  rows <- query @EscrowAction env.sender
+  assertMsg "the action is still active" (map fst rows == [action])
+
+-- | The timelock is the only active timelock.
+assertTimelockActive : Env -> ContractId Timelock -> Script ()
+assertTimelockActive env lock = do
+  rows <- query @MajorityTimelock env.sender
+  assertMsg "the timelock is still active" (map fst rows == [fromInterfaceContractId lock])
+
+assertVoteRecordsConsumed : Env -> DecisionInfo -> Script ()
+assertVoteRecordsConsumed env decision = do
+  senderView <- records env.sender decision
+  recipientView <- records env.recipient decision
+  assertMsg "the vote records are consumed" (null senderView && null recipientView)
+
+assertVoteRecordsOpen : Env -> DecisionInfo -> [ContractId VoteRecord] -> Script ()
+assertVoteRecordsOpen env decision expected = do
+  current <- records env.sender decision
+  assertMsg "the vote records are still open" (current == expected)
+
+assertCannotPropose : Env -> Party -> Party -> EscrowTerms -> Script ()
+assertCannotPropose env submitter proposer terms =
+  submitMustFail submitter $ createCmd (actionBy env proposer terms)
+
+assertCannotOpenVote : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> Script ()
+assertCannotOpenVote env party action terms =
+  submitMustFail party (openVoteCmd env party (if party == env.outsider then "outsider" else identityOf env party) action terms)
+
+-- | The party cannot cast a vote as the given owner identity.
+assertCannotVote : Env -> Party -> Text -> DecisionInfo -> Script ()
+assertCannotVote env party identity decision = do
+  (record, _) <- ownVoteRecord env decision env.sender identity
+  submitMustFail party (voteCmd env party identity record Approve)
+
+assertCannotResolve : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> [ContractId VoteRecord] -> Script ()
+assertCannotResolve _ party action terms shards = submitMustFail party (resolveCmd party action terms shards)
+
+executeAsCmd : [Party] -> ContractId EscrowAction -> EscrowTerms -> Commands ExternalAction_ExecuteResult
+executeAsCmd actors cid terms = exerciseCmd (toInterfaceContractId @ExternalAction cid) ExternalAction_Execute with
+  actors; targetCids = termTargets terms; actionInput = None; snapshots = Map.empty; extraArgs = noArgs
+
+-- | The party cannot execute the action directly, as itself.
+assertCannotExecute : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> Script ()
+assertCannotExecute _ party action terms = submitMustFail party (executeAsCmd [party] action terms)
+
+-- | The party cannot execute the action directly, even claiming other actors.
+assertCannotExecuteAs : Env -> Party -> [Party] -> ContractId EscrowAction -> EscrowTerms -> Script ()
+assertCannotExecuteAs _ party actors action terms = submitMustFail party (executeAsCmd actors action terms)
+
+assertCannotExecuteTimelock : Env -> Party -> ContractId Timelock -> EscrowTerms -> Script ()
+assertCannotExecuteTimelock _ party lock terms = submitMustFail party (lockCmd party lock terms)
+
+-- | The timelock cannot be pointed at a different target.
+assertCannotExecuteRetargeted : Env -> Party -> ContractId Timelock -> ContractId StreamEscrow -> AuthenticId -> Script ()
+assertCannotExecuteRetargeted _ party lock target targetId = submitMustFail party $ exerciseCmd lock Timelock_Execute with
+  actors = [party]; targetCids = Map.singleton targetId (coerceContractId target); extraArgs = noArgs
+
+assertCannotCancelTimelock : Env -> Party -> [Party] -> ContractId Timelock -> Script ()
+assertCannotCancelTimelock _ party actors lock = submitMustFail party $ exerciseCmd lock Timelock_Cancel with
+  actors; extraArgs = noArgs
+
+assertCannotWithdraw : Env -> Party -> ContractId EscrowAction -> Script ()
+assertCannotWithdraw _ party action = submitMustFail party $ exerciseCmd action WithdrawEscrowAction with owner = party
+
+assertCannotExpireYet : Env -> Party -> ContractId EscrowAction -> ContractId Timelock -> Script ()
+assertCannotExpireYet _ party action lock = submitMustFail party $ exerciseCmd action ExpireEscrowExecution with
+  actor = party; timelockCid = fromInterfaceContractId @MajorityTimelock lock
+
+assertCannotCreateEscrowAlone : Env -> Party -> Script ()
+assertCannotCreateEscrowAlone env party = submitMustFail party $ createCmd StreamEscrow with
+  config = env.cfg; state = initialStreamState
+  escrow = EscrowBalance with amount = env.cfg.totalDeposited; owner = env.sender
+  observers = []
+
+assertCannotMutualCancelAlone : Env -> Party -> ContractId StreamEscrow -> Script ()
+assertCannotMutualCancelAlone env party cid =
+  submitMustFail party $ exerciseCmd cid MutualCancel_Stream with cancelTime = env.cfg.startTime
+
+-- | A resolver of one owner only cannot open a decision on a two-owner action.
+assertSoloRulesCannotDecide : Env -> Party -> ContractId EscrowAction -> Script ()
+assertSoloRulesCannotDecide env party action = do
+  solo <- submit party $ createCmd (ownerRules env.sender env.recipient) with
+    resolverId = AuthenticId with authorities = Set.singleton party; name = "solo"
+    voters = Map.fromList [(identityOf env party, Voter 1.0 (Set.singleton party))]
+  submitMustFail party $ exerciseCmd solo MajorityRules_RequestDecision with
+    actor = party; requester = identityOf env party; votableCid = toInterfaceContractId action
+    targetCids = Map.empty; timelocked = False
+    reason = Reason with url = "https://example.com/escrow"; body = "solo"
+
+-- | Nobody can copy an authentic vote record under their own authority.
+assertCannotForgeVoteRecord : Party -> PrivateVoteRecord -> Script ()
+assertCannotForgeVoteRecord party record = submitMustFail party $ createCmd record
+
+proposeRules : Party -> Party -> MajorityRules -> Script (ContractId MajorityRulesProposal)
+proposeRules proposer accepter rules = submit proposer $ createCmd MajorityRulesProposal with proposer; accepter; rules
+
+acceptRules : Party -> ContractId MajorityRulesProposal -> Script (ContractId MajorityRules)
+acceptRules party proposal = submit party $ exerciseCmd proposal AcceptMajorityRulesProposal
+
+withdrawRules : Party -> ContractId MajorityRulesProposal -> Script ()
+withdrawRules party proposal = submit party $ exerciseCmd proposal WithdrawMajorityRulesProposal
+
+assertCannotAcceptRules : Party -> ContractId MajorityRulesProposal -> Script ()
+assertCannotAcceptRules party proposal = submitMustFail party $ exerciseCmd proposal AcceptMajorityRulesProposal
+
+-- | The proposal itself is rejected by its electorate check.
+assertCannotProposeRules : Party -> Party -> MajorityRules -> Script ()
+assertCannotProposeRules proposer accepter rules =
+  submitMustFail proposer $ createCmd MajorityRulesProposal with proposer; accepter; rules
+
+-- | The active rules contracts are exactly these.
+assertRulesUnchanged : Env -> [(ContractId MajorityRules, MajorityRules)] -> Script ()
+assertRulesUnchanged env expected = do
+  current <- query @MajorityRules env.sender
+  assertMsg "no rules were created or archived" (current == expected)
+
+assertRulesCreated : Env -> ContractId MajorityRules -> MajorityRules -> Script ()
+assertRulesCreated env cid expected = do
+  actual <- queryContractId env.recipient cid
+  assertMsg "the accepted rules are exactly the proposed rules" (actual == Some expected)
+
+assertNoRulesProposal : Env -> Script ()
+assertNoRulesProposal env = do
+  rows <- query @MajorityRulesProposal env.sender
+  assertMsg "no rules proposal is left" (null rows)
+
+------------------------------------------------------------------------
+-- Stories
+------------------------------------------------------------------------
+
+-- | Governed creation of an escrow.
+governedCreateEscrow : Script ()
+governedCreateEscrow = do
+  env <- setup
+  -- 1. Sender proposes to create the escrow
+  (terms, action) <- proposeCreateEscrow env env.sender
+  assertActionVisibleToBoth env action
+  -- 2. Sender opens the vote
+  (decision, action) <- openVote env env.sender action terms
+  -- 3. Sender votes
+  castVote env decision env.sender Approve
+  -- 4. Recipient votes
+  castVote env decision env.recipient Approve
+  -- 5. Sender resolves the decision: approved, timelocked
+  lock <- resolveDecision env env.sender action terms decision
+  assertNoEscrow env
+  -- 6. Once the timelock opens, sender executes
+  waitForTimelock
+  executeApproved env env.sender lock terms
+  -- Outcome
+  _ <- assertEscrowCreated env
+  assertActionArchived env action
+
+-- | Governed cancellation of a governed escrow.
+governedCancelEscrow : Script ()
+governedCancelEscrow = do
+  env <- setup
+  streamCid <- governedCreate env
+  -- 1. Recipient proposes to cancel exactly this escrow
+  (terms, action) <- proposeCancel env env.recipient streamCid
+  -- 2. Recipient opens the vote
+  (decision, action) <- openVote env env.recipient action terms
+  -- 3. Sender votes
+  castVote env decision env.sender Approve
+  -- 4. Recipient votes
+  castVote env decision env.recipient Approve
+  -- 5. Recipient resolves the decision
+  lock <- resolveDecision env env.recipient action terms decision
+  assertCannotExecuteTimelock env env.recipient lock terms
+  -- 6. Once the timelock opens, recipient executes
+  waitForTimelock
+  executeApproved env env.recipient lock terms
+  -- Outcome: cancelled at day 4 of 20, so 20.0 vested to the recipient
+  assertEscrowCancelled env 20.0
+  assertActionArchived env action
+  assertCannotExecuteTimelock env env.recipient lock terms
+
+-- | Rule: nothing executes before approval, before the timelock opens, or twice.
+executionGuards : Script ()
+executionGuards = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  assertCannotExecute env env.sender action terms
+  assertCannotExecute env env.recipient action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  assertCannotExecute env env.sender action terms
+  assertCannotExecuteTimelock env env.sender lock terms
+  waitForTimelock
+  executeApproved env env.recipient lock terms
+  assertCannotExecuteTimelock env env.sender lock terms
+  _ <- assertEscrowCreated env
+  pure ()
+
+-- | Rule: either owner proposes; recipient-proposed rules and action work the same way.
+eitherOwnerProposes : Script ()
+eitherOwnerProposes = do
+  env <- setupWith True
+  (terms, action) <- proposeCreateEscrow env env.recipient
+  assertActionVisibleToBoth env action
+  (decision, action) <- openVote env env.recipient action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  waitForTimelock
+  executeApproved env env.recipient lock terms
+  _ <- assertEscrowCreated env
+  assertActionArchived env action
+
+-- | Rule: one owner's signature never suffices for the joint effect.
+singleOwnerCannotBypass : Script ()
+singleOwnerCannotBypass = do
+  env <- setup
+  let createTerms = CreateEscrow env.cfg
+  assertCannotPropose env env.sender env.recipient createTerms
+  assertCannotCreateEscrowAlone env env.sender
+  assertCannotCreateEscrowAlone env env.recipient
+  (terms, action) <- proposeCreateEscrow env env.sender
+  assertCannotExecute env env.sender action terms
+  assertCannotExecuteAs env env.sender [env.sender, env.recipient] action terms
+  assertCannotExecute env env.recipient action terms
+  assertSoloRulesCannotDecide env env.sender action
+  assertNoEscrow env
+
+-- | Rule: an outsider cannot propose, open a vote or vote; an owner cannot vote for the other.
+nonOwnerExcluded : Script ()
+nonOwnerExcluded = do
+  env <- setup
+  assertCannotPropose env env.outsider env.outsider (CreateEscrow env.cfg)
+  (terms, action) <- proposeCreateEscrow env env.sender
+  assertCannotOpenVote env env.outsider action terms
+  (decision, action) <- openVote env env.sender action terms
+  assertCannotVote env env.outsider "sender" decision
+  assertCannotVote env env.recipient "sender" decision
+  bothApprove env decision
+  _ <- resolveDecision env env.recipient action terms decision
+  pure ()
+
+-- | Rule: with two equal voters one approval cannot pass; after the deadline it closes without acceptance.
+singleApprovalInsufficient : Script ()
+singleApprovalInsufficient = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  castVote env decision env.sender Approve
+  shards <- voteRecordsOf env decision
+  assertCannotResolve env env.sender action terms shards
+  assertVoteRecordsOpen env decision shards
+  passTime (days 2)
+  _ <- resolveNotApproved env env.sender action terms decision
+  assertActionArchived env action
+  assertNoEscrow env
+
+-- | Rule: one rejection closes the decision at once and ends the action.
+rejectionTerminal : Script ()
+rejectionTerminal = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  castVote env decision env.recipient Reject
+  shards <- resolveNotApproved env env.sender action terms decision
+  assertActionArchived env action
+  assertCannotExecute env env.sender action terms
+  assertCannotExecute env env.recipient action terms
+  assertCannotResolve env env.sender action terms shards
+  assertNoEscrow env
+
+-- | Rule: before closure a voter can replace its rejection with an approval.
+voteChangeBeforeClosure : Script ()
+voteChangeBeforeClosure = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  castVote env decision env.sender Reject
+  castVote env decision env.sender Approve
+  shards <- voteRecordsOf env decision
+  assertCannotResolve env env.sender action terms shards
+  castVote env decision env.recipient Approve
+  lock <- resolveDecision env env.recipient action terms decision
+  waitForTimelock
+  executeApproved env env.sender lock terms
+  _ <- assertEscrowCreated env
+  pure ()
+
+-- | Rule: resolution needs the complete set of authentic vote records of one decision.
+shardsAndIssuerChecks : Script ()
+shardsAndIssuerChecks = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  (_, original) <- ownVoteRecord env decision env.sender "sender"
+  assertCannotForgeVoteRecord env.outsider original
+  fakeInterface <- submit env.outsider $ createCmd MockVoteRecord with
+    issuer = env.outsider; reader = env.sender
+    recordView = VoteRecordView with
+      decision = original.decision; requester = original.requester; reason = original.reason
+      actionIds = map fst original.actions; schedule = original.schedule; timing = original.timing
+      votes = Map.empty; targets = original.targets; consumers = [env.sender]; meta = emptyMetadata
+  assertCannotResolve env env.sender action terms [toInterfaceContractId fakeInterface]
+  let forgedDecision = decision with resolverId = AuthenticId with authorities = Set.singleton env.outsider; name = "escrow-majority"
+  fake <- submit env.outsider $ createCmd (original with decision = forgedDecision; voterParties = [env.sender])
+  assertCannotResolve env env.sender action terms [toInterfaceContractId fake]
+  bothApprove env decision
+  shards <- voteRecordsOf env decision
+  assertCannotResolve env env.sender action terms (take 1 shards)
+  assertCannotResolve env env.recipient action terms (shards <> shards)
+  (_, otherAction) <- proposeCreateEscrow env env.sender
+  (otherDecision, _) <- openVote env env.sender otherAction terms
+  otherShards <- voteRecordsOf env otherDecision
+  assertCannotResolve env env.sender action terms (take 1 shards <> take 1 otherShards)
+  assertVoteRecordsOpen env decision shards
+  _ <- resolveDecision env env.recipient action terms decision
+  pure ()
+
+-- | Rule: the rules need both owners' consent and exactly the two-owner electorate.
+rulesConsentChecks : Script ()
+rulesConsentChecks = do
+  env <- setup
+  rows <- query @MajorityRules env.sender
+  let [(_, expected)] = rows
+  proposal <- proposeRules env.sender env.recipient expected
+  assertCannotAcceptRules env.sender proposal
+  assertRulesUnchanged env rows
+  cid <- acceptRules env.recipient proposal
+  assertRulesCreated env cid expected
+  assertCannotAcceptRules env.recipient proposal
+  reverse <- proposeRules env.recipient env.sender expected
+  assertCannotAcceptRules env.recipient reverse
+  _ <- acceptRules env.sender reverse
+  assertCannotProposeRules env.sender env.recipient
+    (expected with resolverId = expected.resolverId with authorities = Set.singleton env.sender)
+  assertCannotProposeRules env.sender env.recipient
+    (expected with voters = Map.insert "outsider" (Voter 1.0 (Set.singleton env.outsider)) expected.voters)
+  assertCannotProposeRules env.sender env.recipient
+    (expected with voters = Map.insert "sender" (Voter 2.0 (Set.singleton env.sender)) expected.voters)
+  assertCannotProposeRules env.sender env.outsider expected
+  withdrawn <- proposeRules env.sender env.recipient expected
+  withdrawRules env.sender withdrawn
+  assertCannotAcceptRules env.recipient withdrawn
+  assertNoRulesProposal env
+
+-- | Rule: a native escrow cannot be mutually cancelled by one owner, but can be through governance.
+governedCancelOfNativeEscrow : Script ()
+governedCancelOfNativeEscrow = do
+  env <- setup
+  cid <- nativeFixture env
+  assertCannotMutualCancelAlone env env.sender cid
+  (terms, action) <- proposeCancel env env.sender cid
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  waitForTimelock
+  executeApproved env env.recipient lock terms
+  assertEscrowCancelled env 10.0
+  assertActionArchived env action
+
+-- | Rule: an approved cancel is bound to the exact stream CID; once replaced it fails and never retargets.
+staleCidRollback : Script ()
+staleCidRollback = do
+  env <- setup
+  cid <- nativeFixture env
+  (terms, action) <- proposeCancel env env.sender cid
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  waitForTimelock
+  replacement <- withdrawFromStream env env.recipient cid
+  assertCannotExecuteRetargeted env env.sender lock replacement (escrowTargetId env.cfg)
+  assertCannotExecuteRetargeted env env.sender lock replacement ((escrowTargetId env.cfg) with name = "other-id")
+  assertCannotExecuteTimelock env env.sender lock terms
+  assertTimelockActive env lock
+  assertActionActive env action
+
+-- | Rule: an owner stops an approved action by withdrawing it; one owner cannot
+-- cancel the genuine timelock, and the timelock cannot execute without the action.
+withdrawStopsApprovedAction : Script ()
+withdrawStopsApprovedAction = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  assertCannotCancelTimelock env env.sender [env.sender] lock
+  assertCannotCancelTimelock env env.recipient [env.sender, env.recipient] lock
+  assertCannotWithdraw env env.outsider action
+  withdraw env env.recipient action
+  assertActionArchived env action
+  waitForTimelock
+  assertCannotExecuteTimelock env env.sender lock terms
+  assertNoEscrow env
+
+-- | Rule: after the execution window closes, an owner expires the action and its timelock together.
+expireApprovedAction : Script ()
+expireApprovedAction = do
+  env <- setup
+  (terms, action) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender action terms
+  bothApprove env decision
+  lock <- resolveDecision env env.recipient action terms decision
+  assertCannotExpireYet env env.sender action lock
+  passTime (days 5)
+  expireApproved env env.sender action lock
+  assertCannotExecuteTimelock env env.recipient lock terms
+  assertActionArchived env action
+  assertNoEscrow env
+
+-- | Rule: either owner can withdraw a pending action; an outsider cannot; a withdrawn action cannot be voted on.
+ownerWithdrawal : Script ()
+ownerWithdrawal = do
+  env <- setup
+  (terms, senderAction) <- proposeCreateEscrow env env.sender
+  assertCannotWithdraw env env.outsider senderAction
+  withdraw env env.recipient senderAction
+  assertActionArchived env senderAction
+  assertCannotOpenVote env env.sender senderAction terms
+  (_, recipientAction) <- proposeCreateEscrow env env.recipient
+  withdraw env env.recipient recipientAction
+  assertActionArchived env recipientAction
+
+------------------------
+-- Decision identity
+------------------------
+
+-- | Every vote record created visibly in a request.
+recordsCreatedIn : TransactionTree -> [(ContractId PrivateVoteRecord, PrivateVoteRecord)]
+recordsCreatedIn tree = recordsCreatedInEvents tree.rootEvents
+
+recordsCreatedInEvents : [TreeEvent] -> [(ContractId PrivateVoteRecord, PrivateVoteRecord)]
+recordsCreatedInEvents = concatMap recordsCreatedInEvent
+
+recordsCreatedInEvent : TreeEvent -> [(ContractId PrivateVoteRecord, PrivateVoteRecord)]
+recordsCreatedInEvent (CreatedEvent c) =
+  [(cid, r) | Some cid <- [fromAnyContractId @PrivateVoteRecord c.contractId], Some r <- [fromAnyTemplate c.argument]]
+recordsCreatedInEvent (ExercisedEvent e) = recordsCreatedInEvents e.childEvents
+
+-- | Every escrow action created visibly in a request.
+actionsCreatedIn : TransactionTree -> [(ContractId EscrowAction, EscrowAction)]
+actionsCreatedIn tree = actionsCreatedInEvents tree.rootEvents
+
+actionsCreatedInEvents : [TreeEvent] -> [(ContractId EscrowAction, EscrowAction)]
+actionsCreatedInEvents = concatMap actionsCreatedInEvent
+
+actionsCreatedInEvent : TreeEvent -> [(ContractId EscrowAction, EscrowAction)]
+actionsCreatedInEvent (CreatedEvent c) =
+  [(cid, a) | Some cid <- [fromAnyContractId @EscrowAction c.contractId], Some a <- [fromAnyTemplate c.argument]]
+actionsCreatedInEvent (ExercisedEvent e) = actionsCreatedInEvents e.childEvents
+
+-- | Every vote record archived visibly in a request.
+recordsArchivedIn : TransactionTree -> [ContractId PrivateVoteRecord]
+recordsArchivedIn tree = recordsArchivedInEvents tree.rootEvents
+
+recordsArchivedInEvents : [TreeEvent] -> [ContractId PrivateVoteRecord]
+recordsArchivedInEvents = concatMap recordsArchivedInEvent
+
+recordsArchivedInEvent : TreeEvent -> [ContractId PrivateVoteRecord]
+recordsArchivedInEvent (CreatedEvent _) = []
+recordsArchivedInEvent (ExercisedEvent e) =
+  [cid | e.choice == "Archive", Some cid <- [fromAnyContractId @PrivateVoteRecord e.contractId]]
+    <> recordsArchivedInEvents e.childEvents
+
+-- | An owner opens the vote and keeps the transaction it sees.
+openVoteWithTree : Env -> Party -> ContractId EscrowAction -> EscrowTerms -> Script (DecisionInfo, ContractId EscrowAction, TransactionTree)
+openVoteWithTree env actor action terms = do
+  (result, tree) <- submitResultAndTree actor (openVoteCmd env actor (identityOf env actor) action terms)
+  case result.decision.trackingCid of
+    Some cid -> pure (result.decision, coerceContractId cid, tree)
+    None -> abort "the decision must be named by the opened action"
+
+-- | From what the submitter sees: the opened action names the decision, every
+-- visible vote record carries it, no vote record is archived, and exactly one
+-- opened action is created. Record counts are not asserted, because a ledger
+-- shows a submitter only its own part of a transaction.
+assertNoTransientRecord : DecisionInfo -> ContractId EscrowAction -> TransactionTree -> Script ()
+assertNoTransientRecord decision opened tree = do
+  let shards = recordsCreatedIn tree
+      archived = recordsArchivedIn tree
+      actions = actionsCreatedIn tree
+  assertMsg "the decision is named by the opened action" (decision.trackingCid == Some (coerceContractId opened))
+  assertMsg "every visible vote record carries the decision" (all (\(_, r) -> r.decision == decision) shards)
+  assertMsg "no vote record is archived in the request" (null archived)
+  assertMsg ("expected exactly one opened action, created " <> show (length actions))
+    (case actions of
+      [(cid, a)] -> cid == opened && a.opened
+      _ -> False)
+
+-- | The opened action stores the proposed terms and is opened.
+assertActionOpened : Env -> ContractId EscrowAction -> EscrowTerms -> Script ()
+assertActionOpened env action terms = do
+  found <- queryContractId env.sender action
+  case found of
+    Some stored -> assertMsg "the opened action keeps its terms" (stored.terms == terms && stored.opened)
+    None -> abort "the opened action is not active"
+
+-- | Rule: the request opens the action and names the decision by it, with no transient vote record.
+decisionNamedByAction : Script ()
+decisionNamedByAction = do
+  env <- setup
+  -- 1. Sender proposes to create the escrow
+  (terms, proposed) <- proposeCreateEscrow env env.sender
+  -- 2. Sender opens the vote, which opens the action
+  (decision, action, tree) <- openVoteWithTree env env.sender proposed terms
+  assertNoTransientRecord decision action tree
+  assertActionArchived env proposed
+  assertActionOpened env action terms
+  -- 3. Both owners approve, and the sender resolves
+  bothApprove env decision
+  lock <- resolveDecision env env.sender action terms decision
+  -- 4. Once the timelock opens, the recipient executes the opened action
+  waitForTimelock
+  executeApproved env env.recipient lock terms
+  -- Outcome
+  _ <- assertEscrowCreated env
+  assertActionArchived env action
+
+-- | Rule: an action has at most one decision; neither the consumed nor the opened action opens again.
+secondDecisionOnSameActionFails : Script ()
+secondDecisionOnSameActionFails = do
+  env <- setup
+  (terms, proposed) <- proposeCreateEscrow env env.sender
+  (decision, action) <- openVote env env.sender proposed terms
+  assertCannotOpenVote env env.sender proposed terms
+  assertCannotOpenVote env env.recipient action terms
+  shards <- voteRecordsOf env decision
+  assertVoteRecordsOpen env decision shards
+
+-- | Rule: vote records of two decisions cannot be closed together.
+shardsOfTwoDecisionsDoNotMix : Script ()
+shardsOfTwoDecisionsDoNotMix = do
+  env <- setup
+  (terms, first) <- proposeCreateEscrow env env.sender
+  (_, second) <- proposeCreateEscrow env env.recipient
+  (firstDecision, firstAction) <- openVote env env.sender first terms
+  (secondDecision, secondAction) <- openVote env env.recipient second terms
+  assertMsg "the decisions have different names" (firstDecision /= secondDecision)
+  bothApprove env firstDecision
+  bothApprove env secondDecision
+  firstShards <- voteRecordsOf env firstDecision
+  secondShards <- voteRecordsOf env secondDecision
+  let mixed = take 1 firstShards <> drop 1 secondShards
+  assertCannotResolve env env.sender firstAction terms mixed
+  assertCannotResolve env env.sender secondAction terms mixed
+  assertVoteRecordsOpen env firstDecision firstShards
+  assertVoteRecordsOpen env secondDecision secondShards
+  assertNoEscrow env

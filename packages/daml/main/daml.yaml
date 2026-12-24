@@ -6,6 +6,8 @@ dependencies:
   - daml-prim
   - daml-stdlib
 data-dependencies:
+  - .lib/cap-core-authentic-id-v1-0.1.0.dar
+  - .lib/cap-governance-execution-v1-0.1.0.dar
   - ../interfaces/.daml/dist/canton-streams-interfaces-1.0.0.dar
   # ---------------------------------------------------------------------
   # CIP-56 Token Standard V2. Fetched via `node scripts/fetch-v2-dars.mjs`.
@@ -17,4 +19,6 @@ data-dependencies:
   - .lib/splice-api-token-holding-v2-1.0.0.dar
   - .lib/splice-api-token-allocation-v2-1.0.0.dar
   - .lib/splice-api-token-allocation-request-v2-1.0.0.dar
+build-options:
+  - --target=2.3
 start-navigator: no

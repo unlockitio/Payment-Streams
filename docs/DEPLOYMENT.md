@@ -54,7 +54,10 @@ the target network into one directory. Obtain the already-vetted
 package id, then run:
 
 ```bash
-pnpm daml:build:network -- \
+# Source checkout must be Concordia c85bd905703a2e4d7f02ab4ff62a5fdcbb488154.
+CONCORDIA_SOURCE=/path/to/pinned/concordia CONCORDIA_BUILD_WORK=/path/to/fresh/scratch \
+  bash scripts/provision-concordia.sh
+DPM_SDK_VERSION=3.5.11 pnpm daml:build:network -- \
   --network mainnet \
   --official-dir /path/to/target-validator/dars \
   --interfaces-dar /path/to/vetted/canton-streams-interfaces-1.0.0.dar

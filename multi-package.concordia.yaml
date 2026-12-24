@@ -1,0 +1,6 @@
+# Optional Payment Streams-owned governance over Concordia core interfaces.
+packages:
+  - packages/daml/interfaces
+  - packages/daml/main
+  - packages/daml/concordia-interfaces
+  - packages/daml/concordia
